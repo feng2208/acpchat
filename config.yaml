@@ -1,0 +1,22 @@
+listen: "0.0.0.0:3002"
+data_dir: "data"
+queue_size: 5
+queue_timeout: "3m"
+api_keys:
+  - "sk-your-g-key"
+
+agents:
+  - name: "opencode"
+    command: "E:/bin/opencode.exe"
+    args: ["acp"]
+    cwd: "E:/tmp/workspace/opencode"
+    request_delay: "15-20"
+    # Optional per-agent overrides:
+    # queue_size: 5
+    # queue_timeout: "3m"
+    # permission_policy: "allow" # "allow" (default) or "reject"
+    models:
+      - name: "deepseek-4.1-flash"
+        options:
+          - model: "opencode/deepseek-v4.1-flash-free"
+          - effort: "high"

@@ -1,0 +1,113 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestLoadConfigAndDefaults(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	content := `
+api_keys:
+  - "sk-test-1"
+agents:
+  - name: "opencode"
+    command: "opencode.exe"
+    args: ["acp"]
+    cwd: "."
+    request_delay: 15-20
+    models:
+      - name: "deepseek-4.1-flash"
+        options:
+          - model: "deepseek-4.1-flash"
+          - reasoning_effort: "high"
+          - auto_compact: true
+`
+	if err := os.WriteFile(cfgPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Listen != DefaultListen {
+		t.Fatalf("expected listen %q, got %q", DefaultListen, cfg.Listen)
+	}
+	if cfg.DataDir != DefaultDataDir {
+		t.Fatalf("expected data_dir %q, got %q", DefaultDataDir, cfg.DataDir)
+	}
+	if cfg.QueueSize != DefaultQueueSize {
+		t.Fatalf("expected queue_size %d, got %d", DefaultQueueSize, cfg.QueueSize)
+	}
+	if cfg.QueueTimeout.Duration != DefaultQueueTimeout {
+		t.Fatalf("expected queue_timeout %v, got %v", DefaultQueueTimeout, cfg.QueueTimeout.Duration)
+	}
+	ag := cfg.Agents[0]
+	if !filepath.IsAbs(ag.Cwd) {
+		t.Fatalf("expected absolute cwd, got %q", ag.Cwd)
+	}
+	if ag.RequestDelay.Min != 15*time.Second || ag.RequestDelay.Max != 20*time.Second {
+		t.Fatalf("unexpected request_delay: %+v", ag.RequestDelay)
+	}
+	if ag.PermissionPolicy != "allow" {
+		t.Fatalf("expected default permission_policy allow, got %q", ag.PermissionPolicy)
+	}
+
+	resolvedAg, resolvedModel, ok := cfg.ResolveModel("opencode/deepseek-4.1-flash")
+	if !ok || resolvedAg.Name != "opencode" || resolvedModel.Name != "deepseek-4.1-flash" {
+		t.Fatalf("ResolveModel failed: ok=%v ag=%v model=%v", ok, resolvedAg, resolvedModel)
+	}
+	if len(resolvedModel.Options) != 3 {
+		t.Fatalf("expected 3 options, got %d", len(resolvedModel.Options))
+	}
+	if resolvedModel.Options[0].Key != "model" || resolvedModel.Options[0].Value != "deepseek-4.1-flash" {
+		t.Fatalf("unexpected option[0]: %+v", resolvedModel.Options[0])
+	}
+	if resolvedModel.Options[2].Key != "auto_compact" || resolvedModel.Options[2].Value != true {
+		t.Fatalf("unexpected option[2]: %+v", resolvedModel.Options[2])
+	}
+}
+
+func TestPerAgentQueueOverridesAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	content := `
+listen: "127.0.0.1:4000"
+data_dir: "custom_data"
+queue_size: 7
+queue_timeout: "2m"
+agents:
+  - name: "agent1"
+    command: "echo"
+    queue_size: 3
+    queue_timeout: "45s"
+    request_delay: "0"
+    permission_policy: "reject"
+    models:
+      - name: "m1/sub"
+`
+	if err := os.WriteFile(cfgPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	ag := cfg.Agents[0]
+	if ag.EffectiveQueueSize(cfg.QueueSize) != 3 {
+		t.Fatalf("expected effective queue_size 3, got %d", ag.EffectiveQueueSize(cfg.QueueSize))
+	}
+	if ag.EffectiveQueueTimeout(cfg.QueueTimeout.Duration) != 45*time.Second {
+		t.Fatalf("expected effective queue_timeout 45s, got %v", ag.EffectiveQueueTimeout(cfg.QueueTimeout.Duration))
+	}
+	if ag.RequestDelay.Min != 0 || ag.RequestDelay.Max != 0 {
+		t.Fatalf("expected zero delay, got %+v", ag.RequestDelay)
+	}
+	if _, m, ok := cfg.ResolveModel("agent1/m1/sub"); !ok || m.Name != "m1/sub" {
+		t.Fatalf("expected slash in model name to resolve cleanly")
+	}
+}
