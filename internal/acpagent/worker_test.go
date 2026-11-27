@@ -5,7 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +37,9 @@ type helperAgent struct {
 	supportSessOpt bool
 	askPerm        bool
 	promptDelay    time.Duration
+	initDelay      time.Duration
+	initMarker     string
+	respawnMarker  string
 	failRestore    bool
 	mu             sync.Mutex
 	seq            int
@@ -51,6 +57,14 @@ func runHelperAgent() {
 	if v := os.Getenv("HELPER_PROMPT_DELAY_MS"); v != "" {
 		_, _ = fmt.Sscanf(v, "%d", &delayMs)
 	}
+	initDelayMs := 0
+	if v := os.Getenv("HELPER_INIT_DELAY_MS"); v != "" {
+		_, _ = fmt.Sscanf(v, "%d", &initDelayMs)
+	}
+	exitDelayMs := 0
+	if v := os.Getenv("HELPER_EXIT_DELAY_MS"); v != "" {
+		_, _ = fmt.Sscanf(v, "%d", &exitDelayMs)
+	}
 	ha := &helperAgent{
 		supportRes:     mode == "resume",
 		supportLoad:    mode == "load",
@@ -58,12 +72,18 @@ func runHelperAgent() {
 		askPerm:        os.Getenv("HELPER_ASK_PERM") == "1",
 		failRestore:    os.Getenv("HELPER_FAIL_RESTORE") == "1",
 		promptDelay:    time.Duration(delayMs) * time.Millisecond,
+		initDelay:      time.Duration(initDelayMs) * time.Millisecond,
+		initMarker:     os.Getenv("HELPER_INIT_MARKER"),
+		respawnMarker:  os.Getenv("HELPER_RESPAWN_MARKER"),
 		history:        make(map[string][]string),
 		lastOptions:    make(map[string][]string),
 	}
 	asc := acp.NewAgentSideConnection(ha, os.Stdout, os.Stdin)
 	ha.conn = asc
 	<-asc.Done()
+	if exitDelayMs > 0 {
+		time.Sleep(time.Duration(exitDelayMs) * time.Millisecond)
+	}
 }
 
 func sampleHelperConfigOptions() []acp.SessionConfigOption {
@@ -123,6 +143,21 @@ func sampleHelperModes() *acp.SessionModeState {
 }
 
 func (a *helperAgent) Initialize(_ context.Context, _ acp.InitializeRequest) (acp.InitializeResponse, error) {
+	if a.initDelay > 0 {
+		shouldDelay := true
+		if a.initMarker != "" {
+			if _, err := os.Stat(a.initMarker); os.IsNotExist(err) {
+				_ = os.WriteFile(a.initMarker, []byte("1"), 0o600)
+				shouldDelay = false
+			}
+		}
+		if shouldDelay {
+			if a.respawnMarker != "" {
+				_ = os.WriteFile(a.respawnMarker, []byte("1"), 0o600)
+			}
+			time.Sleep(a.initDelay)
+		}
+	}
 	caps := acp.AgentCapabilities{
 		LoadSession: a.supportLoad,
 		PromptCapabilities: acp.PromptCapabilities{
@@ -744,5 +779,186 @@ func TestWorkerDebugSessionOptionsAndDiffSync(t *testing.T) {
 	}
 	if len(res3.AppliedOptions) != 1 || res3.AppliedOptions[0].Key != "reasoning_effort" {
 		t.Fatalf("expected reasoning_effort applied on resume, got %+v", res3.AppliedOptions)
+	}
+}
+
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestConfigureCmdSysProcAttr(t *testing.T) {
+	configureCmdSysProcAttr(nil)
+	cmd := exec.Command("echo", "ok")
+	configureCmdSysProcAttr(cmd)
+	assertIsolatedSysProcAttr(t, cmd)
+}
+
+func TestManagerParallelCloseNoRestartLog(t *testing.T) {
+	t.Setenv("GO_WANT_HELPER_AGENT", "1")
+	t.Setenv("HELPER_AGENT_MODE", "resume")
+	t.Setenv("HELPER_EXIT_DELAY_MS", "400")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := &config.Config{
+		QueueSize:    5,
+		QueueTimeout: config.Duration{Duration: 2 * time.Second},
+		Agents: []config.AgentConfig{
+			{
+				Name:             "opencode",
+				Command:          exe,
+				Args:             []string{"-test.run=^$"},
+				Cwd:              t.TempDir(),
+				PermissionPolicy: "allow",
+				Models:           []config.ModelConfig{{Name: "m1"}},
+			},
+			{
+				Name:             "agy",
+				Command:          exe,
+				Args:             []string{"-test.run=^$"},
+				Cwd:              t.TempDir(),
+				PermissionPolicy: "allow",
+				Models:           []config.ModelConfig{{Name: "m2"}},
+			},
+		},
+	}
+
+	var logBuf syncBuffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	m, err := NewManager(context.Background(), cfg, st, debuglog.New(false))
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	agyWorker, ok := m.Worker("agy")
+	if !ok {
+		t.Fatal("missing agy worker")
+	}
+	agyWorker.procMu.Lock()
+	agyProc := agyWorker.cmd.Process
+	agyWorker.procMu.Unlock()
+
+	start := time.Now()
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- m.Close()
+	}()
+
+	// Simulate second agent exiting immediately while first agent is still draining exitDelay.
+	time.Sleep(25 * time.Millisecond)
+	if err := agyProc.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("kill agy subprocess: %v", err)
+	}
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Manager.Close returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Manager.Close timed out")
+	}
+
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("expected parallel close to complete promptly, took %s", elapsed)
+	}
+
+	logs := logBuf.String()
+	if strings.Contains(logs, "subprocess exited unexpectedly") || strings.Contains(logs, "restarting...") {
+		t.Fatalf("unexpected restart log during shutdown:\n%s", logs)
+	}
+}
+
+func TestWorkerCloseDuringSpawnAndInitNoOrphan(t *testing.T) {
+	tmpDir := t.TempDir()
+	initMarker := filepath.Join(tmpDir, "init_once")
+	respawnMarker := filepath.Join(tmpDir, "respawn_started")
+
+	var logBuf syncBuffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	w, _ := newTestWorker(
+		t,
+		"resume",
+		0,
+		5,
+		2*time.Second,
+		config.DelayRange{Min: 0, Max: 0, Set: true},
+		"HELPER_INIT_DELAY_MS=200",
+		"HELPER_INIT_MARKER="+initMarker,
+		"HELPER_RESPAWN_MARKER="+respawnMarker,
+	)
+
+	w.procMu.Lock()
+	proc := w.cmd.Process
+	deadCh := w.deadCh
+	w.procMu.Unlock()
+	if err := proc.Kill(); err != nil {
+		t.Fatalf("kill subprocess: %v", err)
+	}
+	<-deadCh
+
+	// Wait deterministically until monitorLoop is inside spawnAndInit's Initialize call.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(respawnMarker); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(respawnMarker); err != nil {
+		t.Fatalf("respawn did not enter Initialize in time: %v", err)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- w.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close timed out while spawnAndInit was in flight")
+	}
+
+	w.procMu.Lock()
+	leakedCmd := w.cmd
+	w.procMu.Unlock()
+	if leakedCmd != nil {
+		t.Fatalf("expected w.cmd to remain nil when closed during spawnAndInit, got %+v", leakedCmd)
+	}
+	if strings.Contains(logBuf.String(), "restart failed") {
+		t.Fatalf("unexpected restart failed log during Close:\n%s", logBuf.String())
 	}
 }

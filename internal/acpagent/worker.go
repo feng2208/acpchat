@@ -111,6 +111,8 @@ type AgentWorker struct {
 	restartedCh  chan struct{}
 
 	closing    atomic.Bool
+	beginOnce  sync.Once
+	closeOnce  sync.Once
 	stopCh     chan struct{}
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
@@ -148,46 +150,49 @@ func (w *AgentWorker) Start(ctx context.Context) error {
 	return nil
 }
 
+func (w *AgentWorker) beginClose() {
+	w.beginOnce.Do(func() {
+		w.closing.Store(true)
+		w.stopCancel()
+		close(w.stopCh)
+
+		w.mu.Lock()
+		for _, job := range w.queue {
+			job.aborted = true
+			job.err = ErrAgentClosed
+			close(job.doneCh)
+		}
+		w.queue = nil
+		w.mu.Unlock()
+	})
+}
+
 // Close shuts down the queue loops and terminates the underlying agent subprocess.
 func (w *AgentWorker) Close() error {
-	if !w.closing.CompareAndSwap(false, true) {
-		return nil
-	}
-	w.stopCancel()
-	close(w.stopCh)
+	w.beginClose()
+	w.closeOnce.Do(func() {
+		w.procMu.Lock()
+		cmd := w.cmd
+		stdin := w.stdin
+		deadCh := w.deadCh
+		w.procMu.Unlock()
 
-	w.mu.Lock()
-	for _, job := range w.queue {
-		job.aborted = true
-		job.err = ErrAgentClosed
-		close(job.doneCh)
-	}
-	w.queue = nil
-	w.mu.Unlock()
-
-	w.procMu.Lock()
-	cmd := w.cmd
-	stdin := w.stdin
-	deadCh := w.deadCh
-	w.procMu.Unlock()
-
-	if stdin != nil {
-		_ = stdin.Close()
-	}
-	if deadCh != nil {
-		select {
-		case <-deadCh:
-		case <-time.After(2 * time.Second):
-			if cmd != nil && cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-			<-deadCh
+		if stdin != nil {
+			_ = stdin.Close()
 		}
-	} else if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
+		if deadCh != nil {
+			select {
+			case <-deadCh:
+			case <-time.After(2 * time.Second):
+				killProcessGroup(cmd)
+				<-deadCh
+			}
+		} else if cmd != nil && cmd.Process != nil {
+			killProcessGroup(cmd)
+		}
 
-	w.wg.Wait()
+		w.wg.Wait()
+	})
 	return nil
 }
 
@@ -332,8 +337,12 @@ func (w *AgentWorker) pickRandomDelayLocked() time.Duration {
 }
 
 func (w *AgentWorker) spawnAndInit(ctx context.Context) error {
+	if w.closing.Load() || ctx.Err() != nil {
+		return ErrAgentClosed
+	}
 	cmd := exec.Command(w.cfg.Command, w.cfg.Args...)
 	cmd.Dir = w.cfg.Cwd
+	configureCmdSysProcAttr(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -374,9 +383,8 @@ func (w *AgentWorker) spawnAndInit(ctx context.Context) error {
 	})
 	if err != nil {
 		_ = stdin.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
+		killProcessGroup(cmd)
+		<-conn.Done()
 		_ = cmd.Wait()
 		return fmt.Errorf("initialize agent %q: %w", w.cfg.Name, err)
 	}
@@ -385,14 +393,21 @@ func (w *AgentWorker) spawnAndInit(ctx context.Context) error {
 		w.inspectAndPrintStartupOptions(initCtx, conn, initResp.AgentCapabilities)
 	}
 
+	w.procMu.Lock()
+	if w.closing.Load() || ctx.Err() != nil {
+		w.procMu.Unlock()
+		_ = stdin.Close()
+		killProcessGroup(cmd)
+		<-conn.Done()
+		_ = cmd.Wait()
+		return ErrAgentClosed
+	}
 	deadCh := make(chan struct{})
 	go func() {
 		<-conn.Done()
 		_ = cmd.Wait()
 		close(deadCh)
 	}()
-
-	w.procMu.Lock()
 	w.cmd = cmd
 	w.stdin = stdin
 	w.conn = conn
@@ -427,6 +442,9 @@ func drainStderr(name string, r io.Reader) {
 func (w *AgentWorker) monitorLoop() {
 	defer w.wg.Done()
 	for {
+		if w.closing.Load() {
+			return
+		}
 		w.procMu.Lock()
 		deadCh := w.deadCh
 		w.procMu.Unlock()
@@ -459,6 +477,9 @@ func (w *AgentWorker) monitorLoop() {
 			err := w.spawnAndInit(w.stopCtx)
 			if err == nil {
 				break
+			}
+			if w.closing.Load() || errors.Is(err, ErrAgentClosed) {
+				return
 			}
 			log.Printf("[agent:%s] restart failed: %v (retrying in %s)", w.cfg.Name, err, backoff)
 			timer := time.NewTimer(backoff)

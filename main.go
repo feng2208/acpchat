@@ -70,15 +70,24 @@ func main() {
 
 	select {
 	case <-rootCtx.Done():
+		stop()
 		log.Printf("shutting down...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
 			log.Printf("http shutdown: %v", err)
 		}
+		if err := manager.Close(); err != nil {
+			log.Printf("close agent manager: %v", err)
+		}
 	case err := <-errCh:
 		if err != nil {
-			log.Fatalf("http server error: %v", err)
+			log.Printf("http server error: %v", err)
+			if closeErr := manager.Close(); closeErr != nil {
+				log.Printf("close agent manager: %v", closeErr)
+			}
+			_ = st.Close()
+			os.Exit(1)
 		}
 	}
 }

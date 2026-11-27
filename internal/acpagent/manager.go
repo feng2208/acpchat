@@ -3,6 +3,7 @@ package acpagent
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"acpchat/internal/config"
 	"acpchat/internal/debuglog"
@@ -40,13 +41,32 @@ func (m *Manager) Worker(agentName string) (*AgentWorker, bool) {
 	return w, ok
 }
 
-// Close gracefully terminates all managed agent workers.
+// Close gracefully terminates all managed agent workers in parallel.
+// It marks every worker as closing synchronously before waiting for subprocesses to exit,
+// preventing one worker's exit from triggering a restart loop while another is shutting down.
 func (m *Manager) Close() error {
-	var firstErr error
 	for _, w := range m.order {
-		if err := w.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		w.beginClose()
 	}
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	for _, w := range m.order {
+		wg.Add(1)
+		go func(w *AgentWorker) {
+			defer wg.Done()
+			if err := w.Close(); err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+			}
+		}(w)
+	}
+	wg.Wait()
 	return firstErr
 }
