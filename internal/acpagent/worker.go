@@ -546,11 +546,11 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 	}
 
 	var (
-		sessionID       string
-		configOptions   []acp.SessionConfigOption
-		modes           *acp.SessionModeState
-		needApplyOpts   bool
-		createdNewSess  bool
+		sessionID      string
+		configOptions  []acp.SessionConfigOption
+		modes          *acp.SessionModeState
+		needApplyOpts  bool
+		createdNewSess bool
 	)
 
 	if errors.Is(err, store.ErrNotFound) {

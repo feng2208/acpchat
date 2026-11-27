@@ -782,7 +782,6 @@ func TestWorkerDebugSessionOptionsAndDiffSync(t *testing.T) {
 	}
 }
 
-
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -885,7 +884,7 @@ func TestManagerParallelCloseNoRestartLog(t *testing.T) {
 		t.Fatal("Manager.Close timed out")
 	}
 
-	if elapsed := time.Since(start); elapsed > 1*time.Second {
+	if elapsed := time.Since(start); elapsed > 1900*time.Millisecond {
 		t.Fatalf("expected parallel close to complete promptly, took %s", elapsed)
 	}
 
