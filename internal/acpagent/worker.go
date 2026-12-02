@@ -110,7 +110,7 @@ type AgentWorker struct {
 	conn         *acp.ClientSideConnection
 	client       *acpClient
 	caps         acp.AgentCapabilities
-	liveSessions map[string]string // sessionID -> currently applied model name
+	liveSessions map[string]*liveSessionState // sessionID -> cached live session state
 	deadCh       chan struct{}
 	restartedCh  chan struct{}
 
@@ -123,10 +123,17 @@ type AgentWorker struct {
 	wg         sync.WaitGroup
 }
 
+type liveSessionState struct {
+	modelName     string
+	configOptions []acp.SessionConfigOption
+	modes         *acp.SessionModeState
+	appliedValues map[string]string
+}
+
 // NewAgentWorker creates a worker for cfg (call Start to spawn the subprocess and background loops).
 func NewAgentWorker(cfg config.AgentConfig, st *store.Store, globalQueueSize int, globalQueueTimeout time.Duration, dbg *debuglog.Logger) *AgentWorker {
 	stopCtx, stopCancel := context.WithCancel(context.Background())
-	return &AgentWorker{
+	w := &AgentWorker{
 		cfg:          cfg,
 		store:        st,
 		debug:        dbg,
@@ -135,11 +142,42 @@ func NewAgentWorker(cfg config.AgentConfig, st *store.Store, globalQueueSize int
 		notifyCh:     make(chan struct{}, 1),
 		rng:          rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), uint64(len(cfg.Name)+1))),
 		client:       newACPClient(cfg.PermissionPolicy),
-		liveSessions: make(map[string]string),
+		liveSessions: make(map[string]*liveSessionState),
 		restartedCh:  make(chan struct{}),
 		stopCh:       make(chan struct{}),
 		stopCtx:      stopCtx,
 		stopCancel:   stopCancel,
+	}
+	w.client.SetSessionStateObserver(w.handleSessionStateUpdate)
+	return w
+}
+
+func (w *AgentWorker) handleSessionStateUpdate(n acp.SessionNotification) {
+	u := n.Update
+	if u.ConfigOptionUpdate == nil && u.CurrentModeUpdate == nil {
+		return
+	}
+	sid := string(n.SessionId)
+	w.procMu.Lock()
+	defer w.procMu.Unlock()
+
+	state := w.liveSessions[sid]
+	if state == nil {
+		return
+	}
+	if state.appliedValues == nil {
+		state.appliedValues = make(map[string]string)
+	}
+	if u.ConfigOptionUpdate != nil {
+		state.configOptions = cloneConfigOptions(u.ConfigOptionUpdate.ConfigOptions)
+		syncAppliedValuesFromConfigOptions(state.appliedValues, state.configOptions)
+	}
+	if u.CurrentModeUpdate != nil {
+		if state.modes == nil {
+			state.modes = &acp.SessionModeState{}
+		}
+		state.modes.CurrentModeId = u.CurrentModeUpdate.CurrentModeId
+		state.appliedValues["mode"] = string(u.CurrentModeUpdate.CurrentModeId)
 	}
 }
 
@@ -416,7 +454,7 @@ func (w *AgentWorker) spawnAndInit(ctx context.Context) error {
 	w.stdin = stdin
 	w.conn = conn
 	w.caps = initResp.AgentCapabilities
-	w.liveSessions = make(map[string]string)
+	w.liveSessions = make(map[string]*liveSessionState)
 	w.deadCh = deadCh
 	close(w.restartedCh)
 	w.restartedCh = make(chan struct{})
@@ -470,7 +508,7 @@ func (w *AgentWorker) monitorLoop() {
 		w.cmd = nil
 		w.stdin = nil
 		w.deadCh = nil
-		w.liveSessions = make(map[string]string)
+		w.liveSessions = make(map[string]*liveSessionState)
 		w.procMu.Unlock()
 
 		backoff := time.Second
@@ -553,7 +591,9 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 		sessionID      string
 		configOptions  []acp.SessionConfigOption
 		modes          *acp.SessionModeState
-		needApplyOpts  bool
+		appliedValues  = make(map[string]string)
+		prevModelName  string
+		isLive         bool
 		createdNewSess bool
 	)
 
@@ -572,9 +612,12 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 			return nil, true, fmt.Errorf("acp session/new: %w", err)
 		}
 		sessionID = string(newResp.SessionId)
-		configOptions = newResp.ConfigOptions
-		modes = newResp.Modes
-		needApplyOpts = true
+		configOptions = cloneConfigOptions(newResp.ConfigOptions)
+		modes = cloneModes(newResp.Modes)
+		syncAppliedValuesFromConfigOptions(appliedValues, configOptions)
+		if modes != nil {
+			appliedValues["mode"] = string(modes.CurrentModeId)
+		}
 		createdNewSess = true
 		res.SessionAction = "new_session"
 	} else {
@@ -601,7 +644,14 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 		sessionID = rec.SessionID
 
 		w.procMu.Lock()
-		_, isLive := w.liveSessions[sessionID]
+		liveState, ok := w.liveSessions[sessionID]
+		if ok && liveState != nil {
+			isLive = true
+			prevModelName = liveState.modelName
+			configOptions = cloneConfigOptions(liveState.configOptions)
+			modes = cloneModes(liveState.modes)
+			appliedValues = cloneStringMap(liveState.appliedValues)
+		}
 		w.procMu.Unlock()
 
 		if !isLive {
@@ -615,8 +665,8 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 				if err != nil {
 					return nil, true, fmt.Errorf("%w (session/resume): %v", ErrRestoreFailed, err)
 				}
-				configOptions = resumeResp.ConfigOptions
-				modes = resumeResp.Modes
+				configOptions = cloneConfigOptions(resumeResp.ConfigOptions)
+				modes = cloneModes(resumeResp.Modes)
 				res.SessionAction = "resume_session"
 			case caps.LoadSession:
 				w.client.BeginReplaySuppression(sessionID)
@@ -629,13 +679,16 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 				if err != nil {
 					return nil, true, fmt.Errorf("%w (session/load): %v", ErrRestoreFailed, err)
 				}
-				configOptions = loadResp.ConfigOptions
-				modes = loadResp.Modes
+				configOptions = cloneConfigOptions(loadResp.ConfigOptions)
+				modes = cloneModes(loadResp.Modes)
 				res.SessionAction = "load_session"
 			default:
 				return nil, false, fmt.Errorf("%w: agent %q supports neither session/resume nor session/load", ErrRestoreFailed, w.cfg.Name)
 			}
-			needApplyOpts = true
+			syncAppliedValuesFromConfigOptions(appliedValues, configOptions)
+			if modes != nil {
+				appliedValues["mode"] = string(modes.CurrentModeId)
+			}
 		} else {
 			res.SessionAction = "reuse_session"
 		}
@@ -643,29 +696,52 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 
 	res.SessionID = sessionID
 
-	if needApplyOpts {
-		if w.debug.Enabled() && (len(configOptions) > 0 || modes != nil) {
-			w.debug.PrintSessionOptions(debuglog.SessionOptionsInfo{
-				Agent:         w.cfg.Name,
-				Source:        res.SessionAction,
-				SessionID:     sessionID,
-				ConfigOptions: formatDebugConfigOptions(configOptions),
-				Modes:         formatDebugModes(modes),
-			})
-		}
-		if len(req.Model.Options) > 0 {
-			applied, skipped, err := syncSessionOptions(ctx, conn, sessionID, configOptions, modes, req.Model.Options)
-			if err != nil {
-				return nil, true, err
+	if !isLive && w.debug.Enabled() && (len(configOptions) > 0 || modes != nil) {
+		w.debug.PrintSessionOptions(debuglog.SessionOptionsInfo{
+			Agent:         w.cfg.Name,
+			Source:        res.SessionAction,
+			SessionID:     sessionID,
+			ConfigOptions: formatDebugConfigOptions(configOptions),
+			Modes:         formatDebugModes(modes),
+		})
+	}
+
+	if len(req.Model.Options) > 0 {
+		var (
+			applied []config.ConfigOption
+			skipped []string
+			syncErr error
+		)
+		configOptions, modes, appliedValues, applied, skipped, syncErr = syncSessionOptions(
+			ctx, conn, sessionID, configOptions, modes, appliedValues, req.Model.Options,
+		)
+		if syncErr != nil {
+			if isLive {
+				w.procMu.Lock()
+				if w.liveSessions != nil {
+					w.liveSessions[sessionID] = &liveSessionState{
+						modelName:     prevModelName,
+						configOptions: cloneConfigOptions(configOptions),
+						modes:         cloneModes(modes),
+						appliedValues: cloneStringMap(appliedValues),
+					}
+				}
+				w.procMu.Unlock()
 			}
-			res.AppliedOptions = applied
-			res.SkippedOptions = skipped
+			return nil, true, syncErr
 		}
+		res.AppliedOptions = applied
+		res.SkippedOptions = skipped
 	}
 
 	w.procMu.Lock()
 	if w.liveSessions != nil {
-		w.liveSessions[sessionID] = req.Model.Name
+		w.liveSessions[sessionID] = &liveSessionState{
+			modelName:     req.Model.Name,
+			configOptions: cloneConfigOptions(configOptions),
+			modes:         cloneModes(modes),
+			appliedValues: cloneStringMap(appliedValues),
+		}
 	}
 	w.procMu.Unlock()
 
@@ -908,13 +984,25 @@ func syncSessionOptions(
 	sessionID string,
 	configOptions []acp.SessionConfigOption,
 	modes *acp.SessionModeState,
+	appliedValues map[string]string,
 	options []config.ConfigOption,
-) (applied []config.ConfigOption, skipped []string, err error) {
+) (
+	nextConfigOptions []acp.SessionConfigOption,
+	nextModes *acp.SessionModeState,
+	nextAppliedValues map[string]string,
+	applied []config.ConfigOption,
+	skipped []string,
+	err error,
+) {
+	if appliedValues == nil {
+		appliedValues = make(map[string]string)
+	}
 	for _, opt := range options {
 		curOpt, found := findConfigOption(configOptions, opt.Key)
 		if !found && opt.Key == "mode" && modes != nil {
 			valStr := fmt.Sprint(opt.Value)
 			if string(modes.CurrentModeId) == valStr {
+				appliedValues["mode"] = valStr
 				skipped = append(skipped, fmt.Sprintf("%s=%s", opt.Key, valStr))
 				continue
 			}
@@ -922,9 +1010,10 @@ func syncSessionOptions(
 				SessionId: acp.SessionId(sessionID),
 				ModeId:    acp.SessionModeId(valStr),
 			}); err != nil {
-				return applied, skipped, fmt.Errorf("set session mode %q: %w", valStr, err)
+				return configOptions, modes, appliedValues, applied, skipped, fmt.Errorf("set session mode %q: %w", valStr, err)
 			}
 			modes.CurrentModeId = acp.SessionModeId(valStr)
+			appliedValues["mode"] = valStr
 			applied = append(applied, opt)
 			continue
 		}
@@ -933,6 +1022,7 @@ func syncSessionOptions(
 		if found && curOpt.Select != nil {
 			want := fmt.Sprint(opt.Value)
 			if string(curOpt.Select.CurrentValue) == want {
+				appliedValues[opt.Key] = want
 				skipped = append(skipped, fmt.Sprintf("%s=%s", opt.Key, want))
 				continue
 			}
@@ -940,27 +1030,104 @@ func syncSessionOptions(
 		} else if found && curOpt.Boolean != nil {
 			wantBool, ok := parseOptionBool(opt.Value)
 			if !ok {
-				return applied, skipped, fmt.Errorf("set boolean session option %q: invalid boolean value %v", opt.Key, opt.Value)
+				return configOptions, modes, appliedValues, applied, skipped, fmt.Errorf("set boolean session option %q: invalid boolean value %v", opt.Key, opt.Value)
 			}
 			if curOpt.Boolean.CurrentValue == wantBool {
+				appliedValues[opt.Key] = fmt.Sprint(wantBool)
 				skipped = append(skipped, fmt.Sprintf("%s=%v", opt.Key, wantBool))
 				continue
 			}
 			desiredVal = wantBool
-		} else if b, ok := opt.Value.(bool); ok {
-			desiredVal = b
+		} else {
+			if b, ok := opt.Value.(bool); ok {
+				desiredVal = b
+			}
+			wantStr := fmt.Sprint(desiredVal)
+			if prevVal, ok := appliedValues[opt.Key]; ok && prevVal == wantStr {
+				skipped = append(skipped, fmt.Sprintf("%s=%s", opt.Key, wantStr))
+				continue
+			}
 		}
 
 		updated, err := applySingleConfigOption(ctx, conn, sessionID, opt.Key, desiredVal)
 		if err != nil {
-			return applied, skipped, err
+			return configOptions, modes, appliedValues, applied, skipped, err
 		}
 		if len(updated) > 0 {
-			configOptions = updated
+			configOptions = cloneConfigOptions(updated)
+			syncAppliedValuesFromConfigOptions(appliedValues, configOptions)
+		} else if found {
+			updateCachedConfigOptionValue(configOptions, opt.Key, desiredVal)
 		}
+		appliedValues[opt.Key] = fmt.Sprint(desiredVal)
 		applied = append(applied, opt)
 	}
-	return applied, skipped, nil
+	return configOptions, modes, appliedValues, applied, skipped, nil
+}
+
+func cloneConfigOptions(opts []acp.SessionConfigOption) []acp.SessionConfigOption {
+	if len(opts) == 0 {
+		return nil
+	}
+	out := make([]acp.SessionConfigOption, len(opts))
+	for i, opt := range opts {
+		if opt.Select != nil {
+			cp := *opt.Select
+			out[i].Select = &cp
+		}
+		if opt.Boolean != nil {
+			cp := *opt.Boolean
+			out[i].Boolean = &cp
+		}
+	}
+	return out
+}
+
+func cloneModes(modes *acp.SessionModeState) *acp.SessionModeState {
+	if modes == nil {
+		return nil
+	}
+	cp := *modes
+	if len(modes.AvailableModes) > 0 {
+		cp.AvailableModes = append([]acp.SessionMode(nil), modes.AvailableModes...)
+	}
+	return &cp
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func syncAppliedValuesFromConfigOptions(applied map[string]string, configOptions []acp.SessionConfigOption) {
+	if applied == nil {
+		return
+	}
+	for _, opt := range configOptions {
+		if opt.Select != nil {
+			applied[string(opt.Select.Id)] = string(opt.Select.CurrentValue)
+		} else if opt.Boolean != nil {
+			applied[string(opt.Boolean.Id)] = fmt.Sprint(opt.Boolean.CurrentValue)
+		}
+	}
+}
+
+func updateCachedConfigOptionValue(configOptions []acp.SessionConfigOption, key string, val any) {
+	for _, opt := range configOptions {
+		if opt.Select != nil && string(opt.Select.Id) == key {
+			opt.Select.CurrentValue = acp.SessionConfigValueId(fmt.Sprint(val))
+			return
+		}
+		if opt.Boolean != nil && string(opt.Boolean.Id) == key {
+			if b, ok := val.(bool); ok {
+				opt.Boolean.CurrentValue = b
+			}
+			return
+		}
+	}
 }
 
 func applySingleConfigOption(ctx context.Context, conn *acp.ClientSideConnection, sessionID, key string, val any) ([]acp.SessionConfigOption, error) {

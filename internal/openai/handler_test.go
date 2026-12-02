@@ -397,7 +397,7 @@ func TestConversationValidationMultimodalAndStreaming(t *testing.T) {
 	}
 
 	// 4. Multi-turn streaming follow-up on conv-1 without stream_options: usage (with cached_tokens) is returned by default,
-	// and reuse_session does NOT re-apply model options.
+	// and reuse_session syncs updated model options when switching models.
 	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
 		headerConversationID:             "conv-1",
 		headerAssistantMessageID:         "msg-2",
@@ -464,8 +464,8 @@ func TestConversationValidationMultimodalAndStreaming(t *testing.T) {
 	if strings.Contains(streamContent.String(), "OLD_TURN_1") || !strings.Contains(streamContent.String(), "txt:LATEST_TURN") {
 		t.Fatalf("expected only LATEST_TURN in streamed content, got %q", streamContent.String())
 	}
-	if !strings.Contains(streamContent.String(), "sess=acp-sess-1") || strings.Contains(streamContent.String(), "model=fast") {
-		t.Fatalf("expected reused session acp-sess-1 without re-applying model=fast, got %q", streamContent.String())
+	if !strings.Contains(streamContent.String(), "sess=acp-sess-1") || !strings.Contains(streamContent.String(), "model=fast") {
+		t.Fatalf("expected reused session acp-sess-1 with updated model=fast, got %q", streamContent.String())
 	}
 
 	// 4b. Explicit stream_options.include_usage=false suppresses usage in streaming response.

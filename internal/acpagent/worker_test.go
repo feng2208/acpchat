@@ -41,6 +41,7 @@ type helperAgent struct {
 	initMarker     string
 	respawnMarker  string
 	failRestore    bool
+	failConfigOpt  string
 	mu             sync.Mutex
 	seq            int
 	history        map[string][]string
@@ -71,6 +72,7 @@ func runHelperAgent() {
 		supportSessOpt: os.Getenv("HELPER_SESSION_OPTIONS") == "1",
 		askPerm:        os.Getenv("HELPER_ASK_PERM") == "1",
 		failRestore:    os.Getenv("HELPER_FAIL_RESTORE") == "1",
+		failConfigOpt:  os.Getenv("HELPER_FAIL_CONFIG_OPT"),
 		promptDelay:    time.Duration(delayMs) * time.Millisecond,
 		initDelay:      time.Duration(initDelayMs) * time.Millisecond,
 		initMarker:     os.Getenv("HELPER_INIT_MARKER"),
@@ -260,12 +262,20 @@ func (a *helperAgent) SetSessionMode(_ context.Context, _ acp.SetSessionModeRequ
 func (a *helperAgent) SetSessionConfigOption(_ context.Context, params acp.SetSessionConfigOptionRequest) (acp.SetSessionConfigOptionResponse, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	var entry string
+	var sid string
 	if params.ValueId != nil {
-		sid := string(params.ValueId.SessionId)
-		a.lastOptions[sid] = append(a.lastOptions[sid], string(params.ValueId.ConfigId)+"="+string(params.ValueId.Value))
+		sid = string(params.ValueId.SessionId)
+		entry = string(params.ValueId.ConfigId) + "=" + string(params.ValueId.Value)
 	} else if params.Boolean != nil {
-		sid := string(params.Boolean.SessionId)
-		a.lastOptions[sid] = append(a.lastOptions[sid], fmt.Sprintf("%s=%v", params.Boolean.ConfigId, params.Boolean.Value))
+		sid = string(params.Boolean.SessionId)
+		entry = fmt.Sprintf("%s=%v", params.Boolean.ConfigId, params.Boolean.Value)
+	}
+	if a.failConfigOpt != "" && entry == a.failConfigOpt {
+		return acp.SetSessionConfigOptionResponse{}, fmt.Errorf("simulated config option failure for %s", entry)
+	}
+	if entry != "" {
+		a.lastOptions[sid] = append(a.lastOptions[sid], entry)
 	}
 	return acp.SetSessionConfigOptionResponse{}, nil
 }
@@ -331,6 +341,24 @@ func (a *helperAgent) Prompt(ctx context.Context, params acp.PromptRequest) (acp
 		SessionId: params.SessionId,
 		Update:    acp.StartToolCall("tool-1", "ignored tool call", acp.WithStartStatus(acp.ToolCallStatusCompleted)),
 	})
+	if strings.Contains(joined, "DRIFT_EFFORT_TO_LOW") {
+		drifted := sampleHelperConfigOptions()
+		drifted[1].Select.CurrentValue = "low"
+		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{
+			SessionId: params.SessionId,
+			Update: acp.SessionUpdate{
+				ConfigOptionUpdate: &acp.SessionConfigOptionUpdate{ConfigOptions: drifted},
+			},
+		})
+	}
+	if strings.Contains(joined, "DRIFT_MODE_TO_CODE") {
+		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{
+			SessionId: params.SessionId,
+			Update: acp.SessionUpdate{
+				CurrentModeUpdate: &acp.SessionCurrentModeUpdate{CurrentModeId: "code"},
+			},
+		})
+	}
 	_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{
 		SessionId: params.SessionId,
 		Update:    acp.UpdateAgentMessageText(fmt.Sprintf("reply(%s;opts=%s)", joined, strings.Join(opts, ","))),
@@ -511,7 +539,7 @@ func TestWorkerSessionResumeAndLoadReplaySuppression(t *testing.T) {
 		}
 		// Simulate process restart by clearing liveSessions in memory while SQLite keeps mapping.
 		w.procMu.Lock()
-		w.liveSessions = make(map[string]string)
+		w.liveSessions = make(map[string]*liveSessionState)
 		w.procMu.Unlock()
 
 		res2, err := w.EnqueueAndRun(context.Background(), RunRequest{
@@ -544,7 +572,7 @@ func TestWorkerSessionResumeAndLoadReplaySuppression(t *testing.T) {
 		}
 
 		w.procMu.Lock()
-		w.liveSessions = make(map[string]string)
+		w.liveSessions = make(map[string]*liveSessionState)
 		w.procMu.Unlock()
 
 		res2, err := w.EnqueueAndRun(context.Background(), RunRequest{
@@ -613,7 +641,7 @@ func TestWorkerPermissionRejectAndUnsupportedRestore(t *testing.T) {
 		}
 
 		w.procMu.Lock()
-		w.liveSessions = make(map[string]string)
+		w.liveSessions = make(map[string]*liveSessionState)
 		w.procMu.Unlock()
 
 		_, err = w.EnqueueAndRun(context.Background(), RunRequest{
@@ -737,7 +765,24 @@ func TestWorkerDebugSessionOptionsAndDiffSync(t *testing.T) {
 		t.Fatalf("expected only reasoning_effort=high sent to agent, got %q", res1.Content)
 	}
 
-	// 3. reuse_session: even with a different model config, options are NOT changed during reuse_session.
+	// 3a. reuse_session with the same model skips all cached options (0 RPCs).
+	resSame, err := w.EnqueueAndRun(context.Background(), RunRequest{
+		ConversationID: "conv-diff",
+		Model:          w.cfg.Models[0],
+		IsMultiTurn:    true,
+		PromptBlocks:   []acp.ContentBlock{acp.TextBlock("turn2-same")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resSame.SessionAction != "reuse_session" {
+		t.Fatalf("expected reuse_session, got %q", resSame.SessionAction)
+	}
+	if len(resSame.AppliedOptions) != 0 || len(resSame.SkippedOptions) != 2 {
+		t.Fatalf("expected 0 applied and 2 skipped on same-model reuse, got applied=%+v skipped=%+v", resSame.AppliedOptions, resSame.SkippedOptions)
+	}
+
+	// 3b. reuse_session switching to a different model syncs differing options.
 	res2, err := w.EnqueueAndRun(context.Background(), RunRequest{
 		ConversationID: "conv-diff",
 		Model:          w.cfg.Models[1],
@@ -750,16 +795,16 @@ func TestWorkerDebugSessionOptionsAndDiffSync(t *testing.T) {
 	if res2.SessionAction != "reuse_session" {
 		t.Fatalf("expected reuse_session, got %q", res2.SessionAction)
 	}
-	if len(res2.AppliedOptions) != 0 || len(res2.SkippedOptions) != 0 {
-		t.Fatalf("expected no option sync on reuse_session, got applied=%+v skipped=%+v", res2.AppliedOptions, res2.SkippedOptions)
+	if len(res2.AppliedOptions) != 1 || res2.AppliedOptions[0].Key != "model" || res2.AppliedOptions[0].Value != "m2" {
+		t.Fatalf("expected model=m2 applied on reuse_session model switch, got applied=%+v skipped=%+v", res2.AppliedOptions, res2.SkippedOptions)
 	}
-	if strings.Contains(res2.Content, "model=m2") {
-		t.Fatalf("unexpected model=m2 option RPC on reuse_session: %q", res2.Content)
+	if !strings.Contains(res2.Content, "model=m2") {
+		t.Fatalf("expected model=m2 sent to agent on reuse_session switch, got %q", res2.Content)
 	}
 
 	// 4. session/resume after restart: compares and sets differing option again.
 	w.procMu.Lock()
-	w.liveSessions = make(map[string]string)
+	w.liveSessions = make(map[string]*liveSessionState)
 	w.procMu.Unlock()
 
 	res3, err := w.EnqueueAndRun(context.Background(), RunRequest{
@@ -1027,5 +1072,96 @@ func TestWorkerValidatePreviousAssistantMessage(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("turn2 with matching previous ID failed: %v", err)
+	}
+}
+
+func TestWorkerReuseSessionDriftAndSyncFailure(t *testing.T) {
+	modelHigh := config.ModelConfig{
+		Name: "deepseek-high",
+		Options: config.OptionList{
+			{Key: "model", Value: "m1"},
+			{Key: "reasoning_effort", Value: "high"},
+			{Key: "mode", Value: "chat"},
+		},
+	}
+	modelLow := config.ModelConfig{
+		Name: "deepseek-low",
+		Options: config.OptionList{
+			{Key: "model", Value: "m1"},
+			{Key: "reasoning_effort", Value: "low"},
+			{Key: "mode", Value: "chat"},
+		},
+	}
+
+	w, st := newTestWorker(
+		t,
+		"resume",
+		0,
+		5,
+		2*time.Second,
+		config.DelayRange{Min: 0, Max: 0, Set: true},
+		"HELPER_SESSION_OPTIONS=1",
+		"HELPER_FAIL_CONFIG_OPT=reasoning_effort=low",
+	)
+	w.cfg.Models = []config.ModelConfig{modelHigh, modelLow}
+
+	// 1. Start conversation on deepseek-high (sets reasoning_effort=high, skips model=m1 and mode=chat).
+	res1, err := w.EnqueueAndRun(context.Background(), RunRequest{
+		ConversationID: "conv-drift",
+		Model:          modelHigh,
+		PromptBlocks:   []acp.ContentBlock{acp.TextBlock("turn1")},
+	})
+	if err != nil {
+		t.Fatalf("turn1 failed: %v", err)
+	}
+	if len(res1.AppliedOptions) != 1 || res1.AppliedOptions[0].Key != "reasoning_effort" {
+		t.Fatalf("expected reasoning_effort applied, got %+v", res1.AppliedOptions)
+	}
+
+	// 2. Switching to deepseek-low fails when SetSessionConfigOption rejects reasoning_effort=low;
+	// liveSessions and SQLite must retain deepseek-high.
+	_, err = w.EnqueueAndRun(context.Background(), RunRequest{
+		ConversationID: "conv-drift",
+		Model:          modelLow,
+		IsMultiTurn:    true,
+		PromptBlocks:   []acp.ContentBlock{acp.TextBlock("turn-fail")},
+	})
+	if err == nil {
+		t.Fatal("expected error when switching to failing option, got nil")
+	}
+	w.procMu.Lock()
+	liveModel := w.liveSessions[res1.SessionID].modelName
+	w.procMu.Unlock()
+	if liveModel != modelHigh.Name {
+		t.Fatalf("expected liveSessions modelName preserved as %q, got %q", modelHigh.Name, liveModel)
+	}
+	rec, err := st.GetSession(context.Background(), "conv-drift")
+	if err != nil || rec.ModelName != modelHigh.Name {
+		t.Fatalf("expected SQLite ModelName preserved as %q, got rec=%+v err=%v", modelHigh.Name, rec, err)
+	}
+
+	// 3. Trigger ConfigOptionUpdate and CurrentModeUpdate drift during a turn on deepseek-high.
+	_, err = w.EnqueueAndRun(context.Background(), RunRequest{
+		ConversationID: "conv-drift",
+		Model:          modelHigh,
+		IsMultiTurn:    true,
+		PromptBlocks:   []acp.ContentBlock{acp.TextBlock("DRIFT_EFFORT_TO_LOW DRIFT_MODE_TO_CODE")},
+	})
+	if err != nil {
+		t.Fatalf("drift turn failed: %v", err)
+	}
+
+	// 4. Next turn on deepseek-high detects the drifted cache and restores reasoning_effort=high and mode=chat.
+	res4, err := w.EnqueueAndRun(context.Background(), RunRequest{
+		ConversationID: "conv-drift",
+		Model:          modelHigh,
+		IsMultiTurn:    true,
+		PromptBlocks:   []acp.ContentBlock{acp.TextBlock("after-drift")},
+	})
+	if err != nil {
+		t.Fatalf("post-drift turn failed: %v", err)
+	}
+	if len(res4.AppliedOptions) != 2 {
+		t.Fatalf("expected 2 drifted options restored, got applied=%+v skipped=%+v", res4.AppliedOptions, res4.SkippedOptions)
 	}
 }

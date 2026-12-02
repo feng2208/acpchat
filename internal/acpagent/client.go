@@ -14,9 +14,10 @@ type UpdateSink func(acp.SessionNotification)
 type acpClient struct {
 	policy string
 
-	mu         sync.Mutex
-	sinks      map[string]UpdateSink
-	suppressed map[string]bool
+	mu            sync.Mutex
+	sinks         map[string]UpdateSink
+	suppressed    map[string]bool
+	onStateUpdate UpdateSink
 }
 
 var _ acp.Client = (*acpClient)(nil)
@@ -27,6 +28,12 @@ func newACPClient(permissionPolicy string) *acpClient {
 		sinks:      make(map[string]UpdateSink),
 		suppressed: make(map[string]bool),
 	}
+}
+
+func (c *acpClient) SetSessionStateObserver(observer UpdateSink) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onStateUpdate = observer
 }
 
 func (c *acpClient) SetPromptSink(sessionID string, sink UpdateSink) {
@@ -102,8 +109,12 @@ func (c *acpClient) SessionUpdate(_ context.Context, params acp.SessionNotificat
 		return nil
 	}
 	sink := c.sinks[sid]
+	observer := c.onStateUpdate
 	c.mu.Unlock()
 
+	if observer != nil && (params.Update.ConfigOptionUpdate != nil || params.Update.CurrentModeUpdate != nil) {
+		observer(params)
+	}
 	if sink != nil {
 		sink(params)
 	}
