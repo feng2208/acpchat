@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -115,6 +116,10 @@ func (a *httpHelperAgent) Prompt(ctx context.Context, p acp.PromptRequest) (acp.
 	opts := append([]string(nil), a.opts[string(p.SessionId)]...)
 	a.mu.Unlock()
 
+	if strings.Contains(strings.Join(desc, "|"), "FAIL_PROMPT") {
+		return acp.PromptResponse{}, errors.New("simulated prompt failure")
+	}
+
 	_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{
 		SessionId: p.SessionId,
 		Update:    acp.UpdateAgentThoughtText("step1;"),
@@ -213,6 +218,15 @@ func setupTestServer(t *testing.T) (*httptest.Server, *bytes.Buffer, *store.Stor
 
 func doJSONReq(t *testing.T, method, url, key, convID string, body any) *http.Response {
 	t.Helper()
+	var headers map[string]string
+	if convID != "" {
+		headers = map[string]string{headerConversationID: convID}
+	}
+	return doJSONReqWithHeaders(t, method, url, key, headers, body)
+}
+
+func doJSONReqWithHeaders(t *testing.T, method, url, key string, headers map[string]string, body any) *http.Response {
+	t.Helper()
 	var r io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -228,8 +242,10 @@ func doJSONReq(t *testing.T, method, url, key, convID string, body any) *http.Re
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	if convID != "" {
-		req.Header.Set("X-Conversation-Id", convID)
+	for k, v := range headers {
+		if v != "" {
+			req.Header.Set(k, v)
+		}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
@@ -285,8 +301,21 @@ func TestConversationValidationMultimodalAndStreaming(t *testing.T) {
 		t.Fatalf("expected 400 for missing X-Conversation-Id, got %d", resp.StatusCode)
 	}
 
+	// 1b. Missing X-Assistant-Message-Id -> 400
+	resp = doJSONReq(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", "conv-1", map[string]any{
+		"model":    "opencode/deepseek-4.1-flash",
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing X-Assistant-Message-Id, got %d", resp.StatusCode)
+	}
+
 	// 2. Multi-turn without existing session -> 400
-	resp = doJSONReq(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", "conv-missing", map[string]any{
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:     "conv-missing",
+		headerAssistantMessageID: "msg-missing-1",
+	}, map[string]any{
 		"model": "opencode/deepseek-4.1-flash",
 		"messages": []map[string]any{
 			{"role": "system", "content": "ignore me"},
@@ -303,7 +332,10 @@ func TestConversationValidationMultimodalAndStreaming(t *testing.T) {
 	// 3. First turn with system + tools + multimodal (text + data image + http image + input_audio)
 	imgDataB64 := base64.StdEncoding.EncodeToString([]byte("img1"))
 	audDataB64 := base64.StdEncoding.EncodeToString([]byte("aud1"))
-	resp = doJSONReq(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", "conv-1", map[string]any{
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:     "conv-1",
+		headerAssistantMessageID: "msg-1",
+	}, map[string]any{
 		"model": "opencode/deepseek-4.1-flash",
 		"tools": []map[string]any{{"type": "function", "function": map[string]any{"name": "noop"}}},
 		"messages": []map[string]any{
@@ -358,7 +390,7 @@ func TestConversationValidationMultimodalAndStreaming(t *testing.T) {
 
 	// Verify -debug output has all 4 sections
 	dbgText := debugBuf.String()
-	for _, marker := range []string{"1. 用户请求内容", "2. 发送给 Agent 的内容", "3. Agent 返回的内容", "4. 返回给用户的内容"} {
+	for _, marker := range []string{"1. 用户请求内容", "2. 发送给 Agent 的内容", "3. Agent 返回的内容", "4. 返回给用户的内容", headerAssistantMessageID, headerPreviousAssistantMessageID} {
 		if !strings.Contains(dbgText, marker) {
 			t.Fatalf("expected debug trace to contain %q, got:\n%s", marker, dbgText)
 		}
@@ -366,7 +398,11 @@ func TestConversationValidationMultimodalAndStreaming(t *testing.T) {
 
 	// 4. Multi-turn streaming follow-up on conv-1 without stream_options: usage (with cached_tokens) is returned by default,
 	// and reuse_session does NOT re-apply model options.
-	resp = doJSONReq(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", "conv-1", map[string]any{
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:             "conv-1",
+		headerAssistantMessageID:         "msg-2",
+		headerPreviousAssistantMessageID: "msg-1",
+	}, map[string]any{
 		"model":  "opencode/fast",
 		"stream": true,
 		"messages": []map[string]any{
@@ -433,7 +469,11 @@ func TestConversationValidationMultimodalAndStreaming(t *testing.T) {
 	}
 
 	// 4b. Explicit stream_options.include_usage=false suppresses usage in streaming response.
-	resp = doJSONReq(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", "conv-1", map[string]any{
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:             "conv-1",
+		headerAssistantMessageID:         "msg-3",
+		headerPreviousAssistantMessageID: "msg-2",
+	}, map[string]any{
 		"model":  "opencode/deepseek-4.1-flash",
 		"stream": true,
 		"stream_options": map[string]any{
@@ -461,12 +501,214 @@ func TestConversationValidationMultimodalAndStreaming(t *testing.T) {
 	resp.Body.Close()
 
 	// 5. Cross-agent switch on existing conv-1 -> 400
-	resp = doJSONReq(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", "conv-1", map[string]any{
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:             "conv-1",
+		headerAssistantMessageID:         "msg-4",
+		headerPreviousAssistantMessageID: "msg-3",
+	}, map[string]any{
 		"model":    "other/m",
 		"messages": []map[string]any{{"role": "user", "content": "switch agent"}},
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for cross-agent switch, got %d", resp.StatusCode)
+	}
+}
+
+func TestAssistantMessageChainValidationAndProviderSwitch(t *testing.T) {
+	ts, _, st := setupTestServer(t)
+
+	// 1. CORS preflight advertises the new message ID headers.
+	optReq, err := http.NewRequest(http.MethodOptions, ts.URL+"/v1/chat/completions", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	optResp, err := http.DefaultClient.Do(optReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	optResp.Body.Close()
+	allowHeaders := optResp.Header.Get("Access-Control-Allow-Headers")
+	if !strings.Contains(allowHeaders, headerAssistantMessageID) || !strings.Contains(allowHeaders, headerPreviousAssistantMessageID) {
+		t.Fatalf("expected CORS Allow-Headers to include message ID headers, got %q", allowHeaders)
+	}
+
+	// 2. First turn with unexpected X-Previous-Assistant-Message-Id -> 400.
+	resp := doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:             "conv-chain",
+		headerAssistantMessageID:         "msg-1",
+		headerPreviousAssistantMessageID: "msg-from-other-provider",
+	}, map[string]any{
+		"model":    "opencode/deepseek-4.1-flash",
+		"messages": []map[string]any{{"role": "user", "content": "turn1"}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unexpected previous ID on new conversation, got %d", resp.StatusCode)
+	}
+
+	// 3. Failed non-stream Turn 1 does not save X-Assistant-Message-Id; retry succeeds.
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:     "conv-chain",
+		headerAssistantMessageID: "msg-fail-1",
+	}, map[string]any{
+		"model":    "opencode/deepseek-4.1-flash",
+		"messages": []map[string]any{{"role": "user", "content": "FAIL_PROMPT"}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on failed prompt, got %d", resp.StatusCode)
+	}
+	rec, err := st.GetSession(context.Background(), "conv-chain")
+	if err != nil {
+		t.Fatalf("expected session row to exist after session/new, got %v", err)
+	}
+	if rec.LastAssistantMessageID != "" {
+		t.Fatalf("expected empty LastAssistantMessageID after failed turn 1, got %q", rec.LastAssistantMessageID)
+	}
+
+	// Retry Turn 1 succeeds and saves msg-1.
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:     "conv-chain",
+		headerAssistantMessageID: "msg-1",
+	}, map[string]any{
+		"model":    "opencode/deepseek-4.1-flash",
+		"messages": []map[string]any{{"role": "user", "content": "turn1-ok"}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on Turn 1 retry, got %d", resp.StatusCode)
+	}
+	rec, err = st.GetSession(context.Background(), "conv-chain")
+	if err != nil || rec.LastAssistantMessageID != "msg-1" {
+		t.Fatalf("expected saved msg-1, got rec=%+v err=%v", rec, err)
+	}
+
+	// 4. Failed streaming Turn 2 must NOT overwrite msg-1.
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:             "conv-chain",
+		headerAssistantMessageID:         "msg-fail-2",
+		headerPreviousAssistantMessageID: "msg-1",
+	}, map[string]any{
+		"model":  "opencode/deepseek-4.1-flash",
+		"stream": true,
+		"messages": []map[string]any{
+			{"role": "user", "content": "turn1-ok"},
+			{"role": "assistant", "content": "ans1"},
+			{"role": "user", "content": "FAIL_PROMPT"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("expected 200 SSE start for mid-stream prompt failure, got %d", resp.StatusCode)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	rec, err = st.GetSession(context.Background(), "conv-chain")
+	if err != nil || rec.LastAssistantMessageID != "msg-1" {
+		t.Fatalf("expected msg-1 preserved after stream error, got rec=%+v err=%v", rec, err)
+	}
+
+	// 5. Missing X-Previous-Assistant-Message-Id on Turn 2 -> 400.
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:     "conv-chain",
+		headerAssistantMessageID: "msg-2",
+	}, map[string]any{
+		"model": "opencode/deepseek-4.1-flash",
+		"messages": []map[string]any{
+			{"role": "user", "content": "turn1-ok"},
+			{"role": "assistant", "content": "ans1"},
+			{"role": "user", "content": "turn2"},
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when X-Previous-Assistant-Message-Id missing on Turn 2, got %d", resp.StatusCode)
+	}
+
+	// 6. Switched to another provider mid-conversation and switched back -> 400.
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:             "conv-chain",
+		headerAssistantMessageID:         "msg-3",
+		headerPreviousAssistantMessageID: "msg-other-provider",
+	}, map[string]any{
+		"model": "opencode/deepseek-4.1-flash",
+		"messages": []map[string]any{
+			{"role": "user", "content": "turn1-ok"},
+			{"role": "assistant", "content": "ans1"},
+			{"role": "user", "content": "turn2-other"},
+			{"role": "assistant", "content": "ans2-other"},
+			{"role": "user", "content": "turn3-back"},
+		},
+	})
+	var errResp ErrorResponse
+	_ = json.NewDecoder(resp.Body).Decode(&errResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || errResp.Error.Code != "previous_assistant_message_mismatch" {
+		t.Fatalf("expected 400 previous_assistant_message_mismatch, got status=%d err=%+v", resp.StatusCode, errResp)
+	}
+
+	// 7. Valid streaming Turn 2 saves msg-2 BEFORE [DONE], enabling immediate non-streaming Turn 3 with prev=msg-2.
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:             "conv-chain",
+		headerAssistantMessageID:         "msg-2",
+		headerPreviousAssistantMessageID: "msg-1",
+	}, map[string]any{
+		"model":  "opencode/fast",
+		"stream": true,
+		"messages": []map[string]any{
+			{"role": "user", "content": "turn1-ok"},
+			{"role": "assistant", "content": "ans1"},
+			{"role": "user", "content": "turn2-ok"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("expected 200 streaming Turn 2, got %d", resp.StatusCode)
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		if scanner.Text() == "data: [DONE]" {
+			recNow, err := st.GetSession(context.Background(), "conv-chain")
+			if err != nil || recNow.LastAssistantMessageID != "msg-2" {
+				resp.Body.Close()
+				t.Fatalf("expected msg-2 persisted before [DONE], got rec=%+v err=%v", recNow, err)
+			}
+		}
+	}
+	resp.Body.Close()
+
+	// Turn 3 with valid prev=msg-2 succeeds and updates to msg-3.
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:             "conv-chain",
+		headerAssistantMessageID:         "msg-3",
+		headerPreviousAssistantMessageID: "msg-2",
+	}, map[string]any{
+		"model": "opencode/fast",
+		"messages": []map[string]any{
+			{"role": "user", "content": "turn1-ok"},
+			{"role": "assistant", "content": "ans1"},
+			{"role": "user", "content": "turn2-ok"},
+			{"role": "assistant", "content": "ans2"},
+			{"role": "user", "content": "turn3-ok"},
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 Turn 3, got %d", resp.StatusCode)
+	}
+
+	// Reusing stale prev=msg-2 after msg-3 -> 400.
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:             "conv-chain",
+		headerAssistantMessageID:         "msg-4",
+		headerPreviousAssistantMessageID: "msg-2",
+	}, map[string]any{
+		"model":    "opencode/fast",
+		"messages": []map[string]any{{"role": "user", "content": "stale"}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for stale previous assistant message ID, got %d", resp.StatusCode)
 	}
 }

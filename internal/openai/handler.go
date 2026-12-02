@@ -20,7 +20,13 @@ import (
 	"acpchat/internal/store"
 )
 
-const maxRequestBodyBytes = 64 << 20 // 64 MiB
+const (
+	maxRequestBodyBytes = 64 << 20 // 64 MiB
+
+	headerConversationID             = "X-Conversation-Id"
+	headerAssistantMessageID         = "X-Assistant-Message-Id"
+	headerPreviousAssistantMessageID = "X-Previous-Assistant-Message-Id"
+)
 
 // Server provides OpenAI-compatible HTTP endpoints backed by ACP agent workers.
 type Server struct {
@@ -54,7 +60,7 @@ func (s *Server) Handler() http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Conversation-Id")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Conversation-Id, X-Assistant-Message-Id, X-Previous-Assistant-Message-Id")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -132,7 +138,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	reqSeq := s.reqCounter.Add(1)
 	reqID := fmt.Sprintf("chatcmpl-%d-%d", time.Now().UnixNano(), reqSeq)
-	convID := strings.TrimSpace(r.Header.Get("X-Conversation-Id"))
+	convID := strings.TrimSpace(r.Header.Get(headerConversationID))
+	assistantMsgID := strings.TrimSpace(r.Header.Get(headerAssistantMessageID))
+	prevAssistantMsgID := strings.TrimSpace(r.Header.Get(headerPreviousAssistantMessageID))
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil {
@@ -157,7 +165,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	debugUserEnvelope := map[string]any{
 		"headers": map[string]string{
-			"X-Conversation-Id": convID,
+			headerConversationID:             convID,
+			headerAssistantMessageID:         assistantMsgID,
+			headerPreviousAssistantMessageID: prevAssistantMsgID,
 		},
 		"body": userReqDebug,
 	}
@@ -183,6 +193,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	if convID == "" {
 		respondErr(http.StatusBadRequest, "missing required header X-Conversation-Id", "invalid_request_error", "missing_conversation_id", nil)
+		return
+	}
+	if assistantMsgID == "" {
+		respondErr(http.StatusBadRequest, "missing required header X-Assistant-Message-Id", "invalid_request_error", "missing_assistant_message_id", nil)
 		return
 	}
 
@@ -215,21 +229,52 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			respondErr(http.StatusBadRequest, "conversation session does not exist for multi-turn request", "invalid_request_error", "session_not_found", nil)
 			return
 		}
-	} else if existingRec.AgentName != agCfg.Name {
-		respondErr(http.StatusBadRequest, fmt.Sprintf("conversation %q belongs to agent %q, cannot route to %q", convID, existingRec.AgentName, agCfg.Name), "invalid_request_error", "agent_mismatch", nil)
-		return
+		if prevAssistantMsgID != "" {
+			respondErr(http.StatusBadRequest, fmt.Sprintf("unexpected %s for new conversation %q", headerPreviousAssistantMessageID, convID), "invalid_request_error", "previous_assistant_message_mismatch", nil)
+			return
+		}
+	} else {
+		if existingRec.AgentName != agCfg.Name {
+			respondErr(http.StatusBadRequest, fmt.Sprintf("conversation %q belongs to agent %q, cannot route to %q", convID, existingRec.AgentName, agCfg.Name), "invalid_request_error", "agent_mismatch", nil)
+			return
+		}
+		if existingRec.LastAssistantMessageID == "" {
+			if isMultiTurn {
+				respondErr(http.StatusBadRequest, fmt.Sprintf("conversation %q has no recorded previous assistant message from this server", convID), "invalid_request_error", "previous_assistant_message_mismatch", nil)
+				return
+			}
+			if prevAssistantMsgID != "" {
+				respondErr(http.StatusBadRequest, fmt.Sprintf("unexpected %s when no previous assistant reply is recorded for conversation %q", headerPreviousAssistantMessageID, convID), "invalid_request_error", "previous_assistant_message_mismatch", nil)
+				return
+			}
+		} else {
+			if prevAssistantMsgID == "" {
+				respondErr(http.StatusBadRequest, fmt.Sprintf("missing required header %s for continuing conversation %q", headerPreviousAssistantMessageID, convID), "invalid_request_error", "missing_previous_assistant_message_id", nil)
+				return
+			}
+			if prevAssistantMsgID != existingRec.LastAssistantMessageID {
+				respondErr(http.StatusBadRequest, "X-Previous-Assistant-Message-Id does not match the last assistant message recorded by this server", "invalid_request_error", "previous_assistant_message_mismatch", nil)
+				return
+			}
+		}
 	}
 
 	if !req.Stream {
 		res, err := worker.EnqueueAndRun(r.Context(), acpagent.RunRequest{
-			ConversationID: convID,
-			Model:          *modelCfg,
-			IsMultiTurn:    isMultiTurn,
-			PromptBlocks:   blocks,
+			ConversationID:             convID,
+			Model:                      *modelCfg,
+			IsMultiTurn:                isMultiTurn,
+			ValidatePreviousAssistant:  true,
+			PreviousAssistantMessageID: prevAssistantMsgID,
+			PromptBlocks:               blocks,
 		})
 		if err != nil {
 			status, errType, errCode := classifyAgentError(err)
 			respondErr(status, err.Error(), errType, errCode, res)
+			return
+		}
+		if err := s.store.UpdateLastAssistantMessageID(r.Context(), convID, assistantMsgID); err != nil {
+			respondErr(http.StatusInternalServerError, "failed to persist assistant message id", "server_error", "store_error", res)
 			return
 		}
 
@@ -265,7 +310,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.handleStreaming(w, r, reqID, convID, req, debugUserEnvelope, worker, *modelCfg, isMultiTurn, blocks)
+	s.handleStreaming(w, r, reqID, convID, assistantMsgID, prevAssistantMsgID, req, debugUserEnvelope, worker, *modelCfg, isMultiTurn, blocks)
 }
 
 func (s *Server) handleStreaming(
@@ -273,6 +318,8 @@ func (s *Server) handleStreaming(
 	r *http.Request,
 	reqID string,
 	convID string,
+	assistantMsgID string,
+	prevAssistantMsgID string,
 	req ChatCompletionRequest,
 	debugUserEnvelope any,
 	worker *acpagent.AgentWorker,
@@ -292,10 +339,12 @@ func (s *Server) handleStreaming(
 	var startedOnce atomic.Bool
 	go func() {
 		res, err := worker.EnqueueAndRun(r.Context(), acpagent.RunRequest{
-			ConversationID: convID,
-			Model:          modelCfg,
-			IsMultiTurn:    isMultiTurn,
-			PromptBlocks:   blocks,
+			ConversationID:             convID,
+			Model:                      modelCfg,
+			IsMultiTurn:                isMultiTurn,
+			ValidatePreviousAssistant:  true,
+			PreviousAssistantMessageID: prevAssistantMsgID,
+			PromptBlocks:               blocks,
 			OnStart: func() {
 				if startedOnce.CompareAndSwap(false, true) {
 					close(startedCh)
@@ -401,26 +450,37 @@ func (s *Server) handleStreaming(
 				},
 			})
 		}
-	} else {
-		reason := mapStopReason(out.res.StopReason)
-		finalChunk := ChatCompletionChunk{
-			ID:      reqID,
-			Object:  "chat.completion.chunk",
-			Created: created,
-			Model:   req.Model,
-			Choices: []ChunkChoice{
-				{
-					Index:        0,
-					Delta:        ChunkDelta{},
-					FinishReason: &reason,
+	} else if r.Context().Err() == nil {
+		if saveErr := s.store.UpdateLastAssistantMessageID(r.Context(), convID, assistantMsgID); saveErr != nil {
+			out.err = saveErr
+			sendSSE(ErrorResponse{
+				Error: ErrorDetail{
+					Message: "failed to persist assistant message id",
+					Type:    "server_error",
+					Code:    "store_error",
 				},
-			},
+			})
+		} else {
+			reason := mapStopReason(out.res.StopReason)
+			finalChunk := ChatCompletionChunk{
+				ID:      reqID,
+				Object:  "chat.completion.chunk",
+				Created: created,
+				Model:   req.Model,
+				Choices: []ChunkChoice{
+					{
+						Index:        0,
+						Delta:        ChunkDelta{},
+						FinishReason: &reason,
+					},
+				},
+			}
+			includeUsage := req.StreamOptions == nil || req.StreamOptions.IncludeUsage == nil || *req.StreamOptions.IncludeUsage
+			if includeUsage && out.res.Usage != nil {
+				finalChunk.Usage = mapUsage(out.res.Usage)
+			}
+			sendSSE(finalChunk)
 		}
-		includeUsage := req.StreamOptions == nil || req.StreamOptions.IncludeUsage == nil || *req.StreamOptions.IncludeUsage
-		if includeUsage && out.res.Usage != nil {
-			finalChunk.Usage = mapUsage(out.res.Usage)
-		}
-		sendSSE(finalChunk)
 	}
 
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
@@ -495,6 +555,10 @@ func classifyAgentError(err error) (status int, errType string, errCode string) 
 		return http.StatusBadRequest, "invalid_request_error", "session_not_found"
 	case errors.Is(err, acpagent.ErrAgentMismatch):
 		return http.StatusBadRequest, "invalid_request_error", "agent_mismatch"
+	case errors.Is(err, acpagent.ErrPrevAssistantMissing):
+		return http.StatusBadRequest, "invalid_request_error", "missing_previous_assistant_message_id"
+	case errors.Is(err, acpagent.ErrPrevAssistantMismatch):
+		return http.StatusBadRequest, "invalid_request_error", "previous_assistant_message_mismatch"
 	case errors.Is(err, acpagent.ErrRestoreFailed):
 		return http.StatusBadGateway, "server_error", "session_restore_failed"
 	case errors.Is(err, acpagent.ErrAgentClosed), errors.Is(err, acpagent.ErrAgentDisconnected):

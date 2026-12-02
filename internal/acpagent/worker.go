@@ -22,13 +22,15 @@ import (
 )
 
 var (
-	ErrQueueFull         = errors.New("agent request queue is full")
-	ErrQueueTimeout      = errors.New("timed out waiting in agent request queue")
-	ErrAgentClosed       = errors.New("agent worker is shutting down")
-	ErrAgentDisconnected = errors.New("agent process is not connected")
-	ErrMultiTurnNoSess   = errors.New("session does not exist for multi-turn conversation")
-	ErrAgentMismatch     = errors.New("conversation belongs to a different agent")
-	ErrRestoreFailed     = errors.New("failed to restore persisted agent session")
+	ErrQueueFull             = errors.New("agent request queue is full")
+	ErrQueueTimeout          = errors.New("timed out waiting in agent request queue")
+	ErrAgentClosed           = errors.New("agent worker is shutting down")
+	ErrAgentDisconnected     = errors.New("agent process is not connected")
+	ErrMultiTurnNoSess       = errors.New("session does not exist for multi-turn conversation")
+	ErrAgentMismatch         = errors.New("conversation belongs to a different agent")
+	ErrRestoreFailed         = errors.New("failed to restore persisted agent session")
+	ErrPrevAssistantMissing  = errors.New("missing required header X-Previous-Assistant-Message-Id")
+	ErrPrevAssistantMismatch = errors.New("X-Previous-Assistant-Message-Id does not match the last assistant message recorded by this server")
 )
 
 // ChunkType classifies streamed text pieces produced by an ACP agent turn.
@@ -47,10 +49,12 @@ type StreamChunk struct {
 
 // RunRequest describes one chat completion execution targeting a specific agent.
 type RunRequest struct {
-	ConversationID string
-	Model          config.ModelConfig
-	IsMultiTurn    bool
-	PromptBlocks   []acp.ContentBlock
+	ConversationID             string
+	Model                      config.ModelConfig
+	IsMultiTurn                bool
+	ValidatePreviousAssistant  bool
+	PreviousAssistantMessageID string
+	PromptBlocks               []acp.ContentBlock
 
 	// OnStart is invoked once session setup completes and Prompt is about to execute.
 	// Stream handlers use this to delay HTTP 200 SSE header flush until queue/session errors are ruled out.
@@ -557,6 +561,9 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 		if req.IsMultiTurn {
 			return nil, false, ErrMultiTurnNoSess
 		}
+		if req.ValidatePreviousAssistant && req.PreviousAssistantMessageID != "" {
+			return nil, false, fmt.Errorf("%w: unexpected value for new conversation", ErrPrevAssistantMismatch)
+		}
 		newResp, err := conn.NewSession(ctx, acp.NewSessionRequest{
 			Cwd:        w.cfg.Cwd,
 			McpServers: []acp.McpServer{},
@@ -573,6 +580,23 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 	} else {
 		if rec.AgentName != w.cfg.Name {
 			return nil, false, fmt.Errorf("%w: expected %q, got %q", ErrAgentMismatch, rec.AgentName, w.cfg.Name)
+		}
+		if req.ValidatePreviousAssistant {
+			if rec.LastAssistantMessageID == "" {
+				if req.IsMultiTurn {
+					return nil, false, fmt.Errorf("%w: conversation has no recorded previous assistant message", ErrPrevAssistantMismatch)
+				}
+				if req.PreviousAssistantMessageID != "" {
+					return nil, false, fmt.Errorf("%w: no previous assistant message is recorded", ErrPrevAssistantMismatch)
+				}
+			} else {
+				if req.PreviousAssistantMessageID == "" {
+					return nil, false, ErrPrevAssistantMissing
+				}
+				if req.PreviousAssistantMessageID != rec.LastAssistantMessageID {
+					return nil, false, ErrPrevAssistantMismatch
+				}
+			}
 		}
 		sessionID = rec.SessionID
 

@@ -961,3 +961,71 @@ func TestWorkerCloseDuringSpawnAndInitNoOrphan(t *testing.T) {
 		t.Fatalf("unexpected restart failed log during Close:\n%s", logBuf.String())
 	}
 }
+
+func TestWorkerValidatePreviousAssistantMessage(t *testing.T) {
+	w, st := newTestWorker(t, "resume", 0, 5, 2*time.Second, config.DelayRange{Min: 0, Max: 0, Set: true})
+
+	// New conversation with unexpected previous assistant ID fails.
+	_, err := w.EnqueueAndRun(context.Background(), RunRequest{
+		ConversationID:             "conv-msg-check",
+		Model:                      w.cfg.Models[0],
+		ValidatePreviousAssistant:  true,
+		PreviousAssistantMessageID: "unexpected-prev",
+		PromptBlocks:               []acp.ContentBlock{acp.TextBlock("hi")},
+	})
+	if !errors.Is(err, ErrPrevAssistantMismatch) {
+		t.Fatalf("expected ErrPrevAssistantMismatch, got %v", err)
+	}
+
+	// Valid first turn succeeds and allows recording message ID.
+	_, err = w.EnqueueAndRun(context.Background(), RunRequest{
+		ConversationID:            "conv-msg-check",
+		Model:                     w.cfg.Models[0],
+		ValidatePreviousAssistant: true,
+		PromptBlocks:              []acp.ContentBlock{acp.TextBlock("turn1")},
+	})
+	if err != nil {
+		t.Fatalf("turn1 failed: %v", err)
+	}
+	if err := st.UpdateLastAssistantMessageID(context.Background(), "conv-msg-check", "msg-1"); err != nil {
+		t.Fatalf("UpdateLastAssistantMessageID failed: %v", err)
+	}
+
+	// Missing previous assistant ID fails.
+	_, err = w.EnqueueAndRun(context.Background(), RunRequest{
+		ConversationID:            "conv-msg-check",
+		Model:                     w.cfg.Models[0],
+		IsMultiTurn:               true,
+		ValidatePreviousAssistant: true,
+		PromptBlocks:              []acp.ContentBlock{acp.TextBlock("turn2-missing")},
+	})
+	if !errors.Is(err, ErrPrevAssistantMissing) {
+		t.Fatalf("expected ErrPrevAssistantMissing, got %v", err)
+	}
+
+	// Mismatched previous assistant ID fails.
+	_, err = w.EnqueueAndRun(context.Background(), RunRequest{
+		ConversationID:             "conv-msg-check",
+		Model:                      w.cfg.Models[0],
+		IsMultiTurn:                true,
+		ValidatePreviousAssistant:  true,
+		PreviousAssistantMessageID: "msg-other-provider",
+		PromptBlocks:               []acp.ContentBlock{acp.TextBlock("turn2-mismatch")},
+	})
+	if !errors.Is(err, ErrPrevAssistantMismatch) {
+		t.Fatalf("expected ErrPrevAssistantMismatch, got %v", err)
+	}
+
+	// Matching previous assistant ID succeeds.
+	_, err = w.EnqueueAndRun(context.Background(), RunRequest{
+		ConversationID:             "conv-msg-check",
+		Model:                      w.cfg.Models[0],
+		IsMultiTurn:                true,
+		ValidatePreviousAssistant:  true,
+		PreviousAssistantMessageID: "msg-1",
+		PromptBlocks:               []acp.ContentBlock{acp.TextBlock("turn2-ok")},
+	})
+	if err != nil {
+		t.Fatalf("turn2 with matching previous ID failed: %v", err)
+	}
+}
