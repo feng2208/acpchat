@@ -225,12 +225,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, store.ErrNotFound) {
-		if isMultiTurn {
-			respondErr(http.StatusBadRequest, "conversation session does not exist for multi-turn request", "invalid_request_error", "session_not_found", nil)
+		if prevAssistantMsgID != "" {
+			respondErr(http.StatusBadRequest, fmt.Sprintf("不能在对话中途切换到该模型，请选择其他模型（新对话不应携带 %s）", headerPreviousAssistantMessageID), "invalid_request_error", "previous_assistant_message_mismatch", nil)
 			return
 		}
-		if prevAssistantMsgID != "" {
-			respondErr(http.StatusBadRequest, fmt.Sprintf("unexpected %s for new conversation %q", headerPreviousAssistantMessageID, convID), "invalid_request_error", "previous_assistant_message_mismatch", nil)
+		if isMultiTurn {
+			respondErr(http.StatusBadRequest, "conversation session does not exist for multi-turn request", "invalid_request_error", "session_not_found", nil)
 			return
 		}
 	} else {
@@ -240,20 +240,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		if existingRec.LastAssistantMessageID == "" {
 			if isMultiTurn {
-				respondErr(http.StatusBadRequest, fmt.Sprintf("conversation %q has no recorded previous assistant message from this server", convID), "invalid_request_error", "previous_assistant_message_mismatch", nil)
+				respondErr(http.StatusBadRequest, "不能在对话中途切换到该模型，请选择其他模型（该对话尚无本服务记录的上一轮回复）", "invalid_request_error", "previous_assistant_message_mismatch", nil)
 				return
 			}
 			if prevAssistantMsgID != "" {
-				respondErr(http.StatusBadRequest, fmt.Sprintf("unexpected %s when no previous assistant reply is recorded for conversation %q", headerPreviousAssistantMessageID, convID), "invalid_request_error", "previous_assistant_message_mismatch", nil)
+				respondErr(http.StatusBadRequest, fmt.Sprintf("不能在对话中途切换到该模型，请选择其他模型（该对话尚无本服务记录的上一轮回复，不应携带 %s）", headerPreviousAssistantMessageID), "invalid_request_error", "previous_assistant_message_mismatch", nil)
 				return
 			}
 		} else {
 			if prevAssistantMsgID == "" {
-				respondErr(http.StatusBadRequest, fmt.Sprintf("missing required header %s for continuing conversation %q", headerPreviousAssistantMessageID, convID), "invalid_request_error", "missing_previous_assistant_message_id", nil)
+				respondErr(http.StatusBadRequest, fmt.Sprintf("不能在对话中途切换到该模型，请选择其他模型（缺少请求头 %s）", headerPreviousAssistantMessageID), "invalid_request_error", "missing_previous_assistant_message_id", nil)
 				return
 			}
 			if prevAssistantMsgID != existingRec.LastAssistantMessageID {
-				respondErr(http.StatusBadRequest, "X-Previous-Assistant-Message-Id does not match the last assistant message recorded by this server", "invalid_request_error", "previous_assistant_message_mismatch", nil)
+				respondErr(http.StatusBadRequest, fmt.Sprintf("不能在对话中途切换到该模型，请选择其他模型（%s 与上一轮记录不匹配）", headerPreviousAssistantMessageID), "invalid_request_error", "previous_assistant_message_mismatch", nil)
 				return
 			}
 		}
