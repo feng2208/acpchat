@@ -220,54 +220,30 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// Pre-validate session rules before entering the agent's queue or cooldown.
 	existingRec, err := s.store.GetSession(r.Context(), convID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		respondErr(http.StatusInternalServerError, "failed to look up conversation session", "server_error", "store_error", nil)
-		return
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			respondErr(http.StatusInternalServerError, "failed to look up conversation session", "server_error", "store_error", nil)
+			return
+		}
+		existingRec = nil
 	}
-	if errors.Is(err, store.ErrNotFound) {
-		if isMultiTurn {
-			respondErr(http.StatusBadRequest, "不能在对话中途切换到该模型，请选择其他模型。", "invalid_request_error", "session_not_found", nil)
-			return
-		}
-		if prevAssistantMsgID != "" {
-			respondErr(http.StatusBadRequest, fmt.Sprintf("unexpected %s for new conversation %q", headerPreviousAssistantMessageID, convID), "invalid_request_error", "previous_assistant_message_mismatch", nil)
-			return
-		}
-	} else {
-		if existingRec.AgentName != agCfg.Name {
-			respondErr(http.StatusBadRequest, fmt.Sprintf("conversation %q belongs to agent %q, cannot route to %q", convID, existingRec.AgentName, agCfg.Name), "invalid_request_error", "agent_mismatch", nil)
-			return
-		}
-		if existingRec.LastAssistantMessageID == "" {
-			if isMultiTurn {
-				respondErr(http.StatusBadRequest, fmt.Sprintf("conversation %q has no recorded previous assistant message from this server", convID), "invalid_request_error", "previous_assistant_message_mismatch", nil)
-				return
-			}
-			if prevAssistantMsgID != "" {
-				respondErr(http.StatusBadRequest, fmt.Sprintf("unexpected %s when no previous assistant reply is recorded for conversation %q", headerPreviousAssistantMessageID, convID), "invalid_request_error", "previous_assistant_message_mismatch", nil)
-				return
-			}
-		} else {
-			if prevAssistantMsgID == "" {
-				respondErr(http.StatusBadRequest, fmt.Sprintf("missing required header %s for continuing conversation %q", headerPreviousAssistantMessageID, convID), "invalid_request_error", "missing_previous_assistant_message_id", nil)
-				return
-			}
-			if prevAssistantMsgID != existingRec.LastAssistantMessageID {
-				respondErr(http.StatusBadRequest, "不能在对话中途切换到该模型，请选择其他模型。", "invalid_request_error", "previous_assistant_message_mismatch", nil)
-				return
-			}
-		}
+
+	runReq := acpagent.RunRequest{
+		ConversationID:             convID,
+		Model:                      *modelCfg,
+		IsMultiTurn:                isMultiTurn,
+		ValidatePreviousAssistant:  true,
+		PreviousAssistantMessageID: prevAssistantMsgID,
+		PromptBlocks:               blocks,
+	}
+	if err := acpagent.ValidateSessionAccess(existingRec, agCfg.Name, runReq); err != nil {
+		status, errType, errCode := classifyAgentError(err)
+		respondErr(status, err.Error(), errType, errCode, nil)
+		return
 	}
 
 	if !req.Stream {
-		res, err := worker.EnqueueAndRun(r.Context(), acpagent.RunRequest{
-			ConversationID:             convID,
-			Model:                      *modelCfg,
-			IsMultiTurn:                isMultiTurn,
-			ValidatePreviousAssistant:  true,
-			PreviousAssistantMessageID: prevAssistantMsgID,
-			PromptBlocks:               blocks,
-		})
+		res, err := worker.EnqueueAndRun(r.Context(), runReq)
 		if err != nil {
 			status, errType, errCode := classifyAgentError(err)
 			respondErr(status, err.Error(), errType, errCode, res)

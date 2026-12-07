@@ -1177,3 +1177,203 @@ func TestWorkerReuseSessionDriftAndSyncFailure(t *testing.T) {
 		t.Fatalf("expected 2 drifted options restored, got applied=%+v skipped=%+v", res4.AppliedOptions, res4.SkippedOptions)
 	}
 }
+
+func TestValidateSessionAccess(t *testing.T) {
+	t.Parallel()
+
+	const switchHint = "不能在对话中途切换到该模型，请选择其他模型。"
+
+	tests := []struct {
+		name      string
+		rec       *store.SessionRecord
+		agent     string
+		req       RunRequest
+		wantErr   error
+		wantExact string
+	}{
+		{
+			name:  "new conversation first turn",
+			rec:   nil,
+			agent: "opencode",
+			req: RunRequest{
+				ValidatePreviousAssistant: true,
+			},
+			wantErr: nil,
+		},
+		{
+			name:  "new conversation multi-turn rejected with switch hint",
+			rec:   nil,
+			agent: "opencode",
+			req: RunRequest{
+				IsMultiTurn:               true,
+				ValidatePreviousAssistant: true,
+			},
+			wantErr:   ErrMultiTurnNoSess,
+			wantExact: switchHint,
+		},
+		{
+			name:  "new conversation with unexpected prev assistant id",
+			rec:   nil,
+			agent: "opencode",
+			req: RunRequest{
+				ValidatePreviousAssistant:  true,
+				PreviousAssistantMessageID: "msg-prev",
+			},
+			wantErr: ErrPrevAssistantUnexpected,
+		},
+		{
+			name:  "new conversation skips prev check when disabled",
+			rec:   nil,
+			agent: "opencode",
+			req: RunRequest{
+				ValidatePreviousAssistant:  false,
+				PreviousAssistantMessageID: "msg-prev",
+			},
+			wantErr: nil,
+		},
+		{
+			name: "existing session belonging to different agent",
+			rec: &store.SessionRecord{
+				ConversationID:         "c1",
+				AgentName:              "opencode",
+				SessionID:              "s1",
+				LastAssistantMessageID: "msg-1",
+			},
+			agent: "other",
+			req: RunRequest{
+				IsMultiTurn:                true,
+				ValidatePreviousAssistant:  true,
+				PreviousAssistantMessageID: "msg-1",
+			},
+			wantErr: ErrAgentMismatch,
+		},
+		{
+			name: "existing session without assistant id allows single turn retry",
+			rec: &store.SessionRecord{
+				ConversationID: "c1",
+				AgentName:      "opencode",
+				SessionID:      "s1",
+			},
+			agent: "opencode",
+			req: RunRequest{
+				ValidatePreviousAssistant: true,
+			},
+			wantErr: nil,
+		},
+		{
+			name: "existing session without assistant id rejects multi-turn",
+			rec: &store.SessionRecord{
+				ConversationID: "c1",
+				AgentName:      "opencode",
+				SessionID:      "s1",
+			},
+			agent: "opencode",
+			req: RunRequest{
+				IsMultiTurn:               true,
+				ValidatePreviousAssistant: true,
+			},
+			wantErr: ErrPrevAssistantUnexpected,
+		},
+		{
+			name: "existing session without assistant id rejects unexpected prev id",
+			rec: &store.SessionRecord{
+				ConversationID: "c1",
+				AgentName:      "opencode",
+				SessionID:      "s1",
+			},
+			agent: "opencode",
+			req: RunRequest{
+				ValidatePreviousAssistant:  true,
+				PreviousAssistantMessageID: "msg-prev",
+			},
+			wantErr: ErrPrevAssistantUnexpected,
+		},
+		{
+			name: "existing session with assistant id skips check when disabled",
+			rec: &store.SessionRecord{
+				ConversationID:         "c1",
+				AgentName:              "opencode",
+				SessionID:              "s1",
+				LastAssistantMessageID: "msg-1",
+			},
+			agent: "opencode",
+			req: RunRequest{
+				IsMultiTurn:               true,
+				ValidatePreviousAssistant: false,
+			},
+			wantErr: nil,
+		},
+		{
+			name: "existing session with assistant id rejects missing prev id",
+			rec: &store.SessionRecord{
+				ConversationID:         "c1",
+				AgentName:              "opencode",
+				SessionID:              "s1",
+				LastAssistantMessageID: "msg-1",
+			},
+			agent: "opencode",
+			req: RunRequest{
+				IsMultiTurn:               true,
+				ValidatePreviousAssistant: true,
+			},
+			wantErr: ErrPrevAssistantMissing,
+		},
+		{
+			name: "existing session with assistant id rejects mismatched prev id with switch hint",
+			rec: &store.SessionRecord{
+				ConversationID:         "c1",
+				AgentName:              "opencode",
+				SessionID:              "s1",
+				LastAssistantMessageID: "msg-1",
+			},
+			agent: "opencode",
+			req: RunRequest{
+				IsMultiTurn:                true,
+				ValidatePreviousAssistant:  true,
+				PreviousAssistantMessageID: "msg-other",
+			},
+			wantErr:   ErrPrevAssistantMismatch,
+			wantExact: switchHint,
+		},
+		{
+			name: "existing session with matching prev id succeeds",
+			rec: &store.SessionRecord{
+				ConversationID:         "c1",
+				AgentName:              "opencode",
+				SessionID:              "s1",
+				LastAssistantMessageID: "msg-1",
+			},
+			agent: "opencode",
+			req: RunRequest{
+				IsMultiTurn:                true,
+				ValidatePreviousAssistant:  true,
+				PreviousAssistantMessageID: "msg-1",
+			},
+			wantErr: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assertValidationResult(t, ValidateSessionAccess(tc.rec, tc.agent, tc.req), tc.wantErr, tc.wantExact)
+		})
+	}
+}
+
+func assertValidationResult(t *testing.T, got, wantErr error, wantExact string) {
+	t.Helper()
+	if wantErr == nil {
+		if got != nil {
+			t.Fatalf("ValidateSessionAccess() error = %v, want nil", got)
+		}
+		return
+	}
+	if !errors.Is(got, wantErr) {
+		t.Fatalf("ValidateSessionAccess() error = %v, want errors.Is(..., %v)", got, wantErr)
+	}
+	if wantExact != "" && got.Error() != wantExact {
+		t.Fatalf("ValidateSessionAccess() error text = %q, want %q", got.Error(), wantExact)
+	}
+}
