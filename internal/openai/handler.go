@@ -226,7 +226,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		if isMultiTurn {
-			respondErr(http.StatusBadRequest, "conversation session does not exist for multi-turn request", "invalid_request_error", "session_not_found", nil)
+			respondErr(http.StatusBadRequest, "不能在对话中途切换到该模型，请选择其他模型。", "invalid_request_error", "session_not_found", nil)
 			return
 		}
 		if prevAssistantMsgID != "" {

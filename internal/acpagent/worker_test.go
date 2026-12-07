@@ -1010,6 +1010,18 @@ func TestWorkerCloseDuringSpawnAndInitNoOrphan(t *testing.T) {
 func TestWorkerValidatePreviousAssistantMessage(t *testing.T) {
 	w, st := newTestWorker(t, "resume", 0, 5, 2*time.Second, config.DelayRange{Min: 0, Max: 0, Set: true})
 
+	// Multi-turn on a new conversation returns ErrMultiTurnNoSess with the mid-conversation switch hint.
+	_, multiErr := w.EnqueueAndRun(context.Background(), RunRequest{
+		ConversationID:            "conv-msg-check-missing",
+		Model:                     w.cfg.Models[0],
+		IsMultiTurn:               true,
+		ValidatePreviousAssistant: true,
+		PromptBlocks:              []acp.ContentBlock{acp.TextBlock("hi")},
+	})
+	if !errors.Is(multiErr, ErrMultiTurnNoSess) || multiErr.Error() != "不能在对话中途切换到该模型，请选择其他模型。" {
+		t.Fatalf("expected ErrMultiTurnNoSess with exact hint, got %v", multiErr)
+	}
+
 	// New conversation with unexpected previous assistant ID fails.
 	_, err := w.EnqueueAndRun(context.Background(), RunRequest{
 		ConversationID:             "conv-msg-check",

@@ -324,9 +324,11 @@ func TestConversationValidationMultimodalAndStreaming(t *testing.T) {
 			{"role": "user", "content": "turn2"},
 		},
 	})
+	var multiTurnErr ErrorResponse
+	_ = json.NewDecoder(resp.Body).Decode(&multiTurnErr)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for multi-turn on new conversation, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusBadRequest || multiTurnErr.Error.Message != "不能在对话中途切换到该模型，请选择其他模型。" {
+		t.Fatalf("expected 400 with switch-model hint for multi-turn on new conversation, got status=%d err=%+v", resp.StatusCode, multiTurnErr)
 	}
 
 	// 3. First turn with system + tools + multimodal (text + data image + http image + input_audio)

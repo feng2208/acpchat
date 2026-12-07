@@ -26,7 +26,7 @@ var (
 	ErrQueueTimeout            = errors.New("timed out waiting in agent request queue")
 	ErrAgentClosed             = errors.New("agent worker is shutting down")
 	ErrAgentDisconnected       = errors.New("agent process is not connected")
-	ErrMultiTurnNoSess         = errors.New("session does not exist for multi-turn conversation")
+	ErrMultiTurnNoSess         = errors.New("不能在对话中途切换到该模型，请选择其他模型。")
 	ErrAgentMismatch           = errors.New("conversation belongs to a different agent")
 	ErrRestoreFailed           = errors.New("failed to restore persisted agent session")
 	ErrPrevAssistantMissing    = errors.New("missing required header X-Previous-Assistant-Message-Id")
