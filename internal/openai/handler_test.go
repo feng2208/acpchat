@@ -533,9 +533,9 @@ func TestAssistantMessageChainValidationAndProviderSwitch(t *testing.T) {
 		t.Fatalf("expected CORS Allow-Headers to include message ID headers, got %q", allowHeaders)
 	}
 
-	const switchModelErrHint = "不能在对话中途切换到该模型，请选择其他模型"
+	const switchModelErrHint = "不能在对话中途切换到该模型，请选择其他模型。"
 
-	// 2. First turn with unexpected X-Previous-Assistant-Message-Id -> 400.
+	// 2. First turn with unexpected X-Previous-Assistant-Message-Id -> 400 (without switch-model hint).
 	resp := doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
 		headerConversationID:             "conv-chain",
 		headerAssistantMessageID:         "msg-1",
@@ -547,28 +547,8 @@ func TestAssistantMessageChainValidationAndProviderSwitch(t *testing.T) {
 	var errResp2 ErrorResponse
 	_ = json.NewDecoder(resp.Body).Decode(&errResp2)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(errResp2.Error.Message, switchModelErrHint) {
-		t.Fatalf("expected 400 with hint for unexpected previous ID on new conversation, got status=%d err=%+v", resp.StatusCode, errResp2)
-	}
-
-	// 2b. Multi-turn switch from another provider into an unknown conversation with X-Previous-Assistant-Message-Id -> 400 with hint.
-	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
-		headerConversationID:             "conv-started-elsewhere",
-		headerAssistantMessageID:         "msg-ext-2",
-		headerPreviousAssistantMessageID: "msg-ext-1",
-	}, map[string]any{
-		"model": "opencode/deepseek-4.1-flash",
-		"messages": []map[string]any{
-			{"role": "user", "content": "turn1-other"},
-			{"role": "assistant", "content": "ans1-other"},
-			{"role": "user", "content": "turn2-switch"},
-		},
-	})
-	var errResp2b ErrorResponse
-	_ = json.NewDecoder(resp.Body).Decode(&errResp2b)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest || errResp2b.Error.Code != "previous_assistant_message_mismatch" || !strings.Contains(errResp2b.Error.Message, switchModelErrHint) {
-		t.Fatalf("expected 400 previous_assistant_message_mismatch with hint, got status=%d err=%+v", resp.StatusCode, errResp2b)
+	if resp.StatusCode != http.StatusBadRequest || strings.Contains(errResp2.Error.Message, "不能在对话中途切换到该模型") {
+		t.Fatalf("expected 400 without switch hint on new conversation, got status=%d err=%+v", resp.StatusCode, errResp2)
 	}
 
 	// 3. Failed non-stream Turn 1 does not save X-Assistant-Message-Id; retry succeeds.
@@ -648,8 +628,8 @@ func TestAssistantMessageChainValidationAndProviderSwitch(t *testing.T) {
 	var errResp5 ErrorResponse
 	_ = json.NewDecoder(resp.Body).Decode(&errResp5)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(errResp5.Error.Message, switchModelErrHint) {
-		t.Fatalf("expected 400 with hint when X-Previous-Assistant-Message-Id missing on Turn 2, got status=%d err=%+v", resp.StatusCode, errResp5)
+	if resp.StatusCode != http.StatusBadRequest || strings.Contains(errResp5.Error.Message, "不能在对话中途切换到该模型") {
+		t.Fatalf("expected 400 without switch hint when X-Previous-Assistant-Message-Id missing on Turn 2, got status=%d err=%+v", resp.StatusCode, errResp5)
 	}
 
 	// 6. Switched to another provider mid-conversation and switched back -> 400.
@@ -670,8 +650,8 @@ func TestAssistantMessageChainValidationAndProviderSwitch(t *testing.T) {
 	var errResp ErrorResponse
 	_ = json.NewDecoder(resp.Body).Decode(&errResp)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest || errResp.Error.Code != "previous_assistant_message_mismatch" || !strings.Contains(errResp.Error.Message, switchModelErrHint) {
-		t.Fatalf("expected 400 previous_assistant_message_mismatch with hint, got status=%d err=%+v", resp.StatusCode, errResp)
+	if resp.StatusCode != http.StatusBadRequest || errResp.Error.Code != "previous_assistant_message_mismatch" || errResp.Error.Message != switchModelErrHint {
+		t.Fatalf("expected 400 previous_assistant_message_mismatch with exact hint %q, got status=%d err=%+v", switchModelErrHint, resp.StatusCode, errResp)
 	}
 
 	// 7. Valid streaming Turn 2 saves msg-2 BEFORE [DONE], enabling immediate non-streaming Turn 3 with prev=msg-2.

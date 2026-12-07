@@ -1018,8 +1018,8 @@ func TestWorkerValidatePreviousAssistantMessage(t *testing.T) {
 		PreviousAssistantMessageID: "unexpected-prev",
 		PromptBlocks:               []acp.ContentBlock{acp.TextBlock("hi")},
 	})
-	if !errors.Is(err, ErrPrevAssistantMismatch) || !strings.Contains(err.Error(), "不能在对话中途切换到该模型，请选择其他模型") {
-		t.Fatalf("expected ErrPrevAssistantMismatch with hint, got %v", err)
+	if !errors.Is(err, ErrPrevAssistantUnexpected) || strings.Contains(err.Error(), "不能在对话中途切换到该模型") {
+		t.Fatalf("expected ErrPrevAssistantUnexpected without switch hint, got %v", err)
 	}
 
 	// Valid first turn succeeds and allows recording message ID.
@@ -1044,8 +1044,8 @@ func TestWorkerValidatePreviousAssistantMessage(t *testing.T) {
 		ValidatePreviousAssistant: true,
 		PromptBlocks:              []acp.ContentBlock{acp.TextBlock("turn2-missing")},
 	})
-	if !errors.Is(err, ErrPrevAssistantMissing) || !strings.Contains(err.Error(), "不能在对话中途切换到该模型，请选择其他模型") {
-		t.Fatalf("expected ErrPrevAssistantMissing with hint, got %v", err)
+	if !errors.Is(err, ErrPrevAssistantMissing) || strings.Contains(err.Error(), "不能在对话中途切换到该模型") {
+		t.Fatalf("expected ErrPrevAssistantMissing without switch hint, got %v", err)
 	}
 
 	// Mismatched previous assistant ID fails.
@@ -1057,8 +1057,8 @@ func TestWorkerValidatePreviousAssistantMessage(t *testing.T) {
 		PreviousAssistantMessageID: "msg-other-provider",
 		PromptBlocks:               []acp.ContentBlock{acp.TextBlock("turn2-mismatch")},
 	})
-	if !errors.Is(err, ErrPrevAssistantMismatch) {
-		t.Fatalf("expected ErrPrevAssistantMismatch, got %v", err)
+	if !errors.Is(err, ErrPrevAssistantMismatch) || err.Error() != "不能在对话中途切换到该模型，请选择其他模型。" {
+		t.Fatalf("expected ErrPrevAssistantMismatch exact hint, got %v", err)
 	}
 
 	// Matching previous assistant ID succeeds.

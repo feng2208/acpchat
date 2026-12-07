@@ -22,15 +22,16 @@ import (
 )
 
 var (
-	ErrQueueFull             = errors.New("agent request queue is full")
-	ErrQueueTimeout          = errors.New("timed out waiting in agent request queue")
-	ErrAgentClosed           = errors.New("agent worker is shutting down")
-	ErrAgentDisconnected     = errors.New("agent process is not connected")
-	ErrMultiTurnNoSess       = errors.New("session does not exist for multi-turn conversation")
-	ErrAgentMismatch         = errors.New("conversation belongs to a different agent")
-	ErrRestoreFailed         = errors.New("failed to restore persisted agent session")
-	ErrPrevAssistantMissing  = errors.New("不能在对话中途切换到该模型，请选择其他模型（缺少请求头 X-Previous-Assistant-Message-Id）")
-	ErrPrevAssistantMismatch = errors.New("不能在对话中途切换到该模型，请选择其他模型（X-Previous-Assistant-Message-Id 与上一轮记录不匹配）")
+	ErrQueueFull               = errors.New("agent request queue is full")
+	ErrQueueTimeout            = errors.New("timed out waiting in agent request queue")
+	ErrAgentClosed             = errors.New("agent worker is shutting down")
+	ErrAgentDisconnected       = errors.New("agent process is not connected")
+	ErrMultiTurnNoSess         = errors.New("session does not exist for multi-turn conversation")
+	ErrAgentMismatch           = errors.New("conversation belongs to a different agent")
+	ErrRestoreFailed           = errors.New("failed to restore persisted agent session")
+	ErrPrevAssistantMissing    = errors.New("missing required header X-Previous-Assistant-Message-Id")
+	ErrPrevAssistantUnexpected = errors.New("unexpected X-Previous-Assistant-Message-Id")
+	ErrPrevAssistantMismatch   = errors.New("不能在对话中途切换到该模型，请选择其他模型。")
 )
 
 // ChunkType classifies streamed text pieces produced by an ACP agent turn.
@@ -598,11 +599,11 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 	)
 
 	if errors.Is(err, store.ErrNotFound) {
-		if req.ValidatePreviousAssistant && req.PreviousAssistantMessageID != "" {
-			return nil, false, fmt.Errorf("%w: unexpected value for new conversation", ErrPrevAssistantMismatch)
-		}
 		if req.IsMultiTurn {
 			return nil, false, ErrMultiTurnNoSess
+		}
+		if req.ValidatePreviousAssistant && req.PreviousAssistantMessageID != "" {
+			return nil, false, fmt.Errorf("%w: unexpected value for new conversation", ErrPrevAssistantUnexpected)
 		}
 		newResp, err := conn.NewSession(ctx, acp.NewSessionRequest{
 			Cwd:        w.cfg.Cwd,
@@ -627,10 +628,10 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 		if req.ValidatePreviousAssistant {
 			if rec.LastAssistantMessageID == "" {
 				if req.IsMultiTurn {
-					return nil, false, fmt.Errorf("%w: conversation has no recorded previous assistant message", ErrPrevAssistantMismatch)
+					return nil, false, fmt.Errorf("%w: conversation has no recorded previous assistant message", ErrPrevAssistantUnexpected)
 				}
 				if req.PreviousAssistantMessageID != "" {
-					return nil, false, fmt.Errorf("%w: no previous assistant message is recorded", ErrPrevAssistantMismatch)
+					return nil, false, fmt.Errorf("%w: no previous assistant message is recorded", ErrPrevAssistantUnexpected)
 				}
 			} else {
 				if req.PreviousAssistantMessageID == "" {
