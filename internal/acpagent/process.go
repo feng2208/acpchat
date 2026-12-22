@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -20,6 +21,12 @@ func (w *AgentWorker) spawnAndInit(ctx context.Context) error {
 	}
 	cmd := exec.Command(w.cfg.Command, w.cfg.Args...)
 	cmd.Dir = w.cfg.Cwd
+	w.procMu.Lock()
+	proxy := w.mitm
+	w.procMu.Unlock()
+	if proxy != nil {
+		cmd.Env = proxy.Env(os.Environ())
+	}
 	configureCmdSysProcAttr(cmd)
 
 	stdin, err := cmd.StdinPipe()

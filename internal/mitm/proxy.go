@@ -1,0 +1,647 @@
+package mitm
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	defaultMaxCaptureBytes = 4 << 20 // 4 MiB per request/response body log
+	tlsHandshakeTimeout    = 10 * time.Second
+)
+
+type targetHostKey struct{}
+
+// Trace holds one captured HTTP(S) exchange forwarded through the local MITM proxy.
+type Trace struct {
+	Timestamp             time.Time
+	Method                string
+	URL                   string
+	RequestHeaders        http.Header
+	StrippedHeaders       []string
+	RequestBody           string
+	RequestBodyTruncated  bool
+	StatusCode            int
+	Status                string
+	ResponseHeaders       http.Header
+	ResponseBody          string
+	ResponseBodyTruncated bool
+	Duration              time.Duration
+	Error                 string
+	IsWebSocket           bool
+}
+
+// Proxy is a loopback-only HTTP/HTTPS MITM forward proxy that logs redacted requests and plaintext responses.
+type Proxy struct {
+	ca              *ephemCA
+	listener        net.Listener
+	mitmListener    *chanListener
+	proxyServer     *http.Server
+	mitmServer      *http.Server
+	transport       *http.Transport
+	dialer          *net.Dialer
+	onTrace         func(Trace)
+	maxCaptureBytes int
+
+	closing atomic.Bool
+	once    sync.Once
+	wg      sync.WaitGroup
+}
+
+// New starts a loopback MITM proxy on 127.0.0.1 with an ephemeral in-memory root CA.
+// Outbound requests strip Accept-Encoding (with DisableCompression enabled) so upstream returns plaintext.
+func New(onTrace func(Trace)) (*Proxy, error) {
+	ca, err := newEphemCA()
+	if err != nil {
+		return nil, err
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = ca.Close()
+		return nil, fmt.Errorf("listen loopback mitm proxy: %w", err)
+	}
+
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		DisableCompression:    true, // Ensure Accept-Encoding is actually absent on the wire.
+		MaxIdleConns:          32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+
+	p := &Proxy{
+		ca:              ca,
+		listener:        ln,
+		mitmListener:    newChanListener(ln.Addr()),
+		transport:       transport,
+		dialer:          dialer,
+		onTrace:         onTrace,
+		maxCaptureBytes: defaultMaxCaptureBytes,
+	}
+
+	p.proxyServer = &http.Server{
+		Handler:           http.HandlerFunc(p.handleProxy),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	p.mitmServer = &http.Server{
+		Handler:           http.HandlerFunc(p.handleMITMRequest),
+		ReadHeaderTimeout: 15 * time.Second,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if mc, ok := c.(*mitmConn); ok {
+				return context.WithValue(ctx, targetHostKey{}, mc.targetHost)
+			}
+			return ctx
+		},
+	}
+
+	p.wg.Add(2)
+	go func() {
+		defer p.wg.Done()
+		_ = p.proxyServer.Serve(p.listener)
+	}()
+	go func() {
+		defer p.wg.Done()
+		_ = p.mitmServer.Serve(p.mitmListener)
+	}()
+
+	return p, nil
+}
+
+// URL returns the loopback proxy URL (e.g. http://127.0.0.1:54321).
+func (p *Proxy) URL() string {
+	return "http://" + p.listener.Addr().String()
+}
+
+// CACertPath returns the filesystem path of the temporary public root CA certificate PEM.
+func (p *Proxy) CACertPath() string {
+	return p.ca.certPEM
+}
+
+// Env returns a copy of base configured to route HTTP/HTTPS traffic through this proxy and trust its CA.
+func (p *Proxy) Env(base []string) []string {
+	proxyURL := p.URL()
+	caPath := p.CACertPath()
+	overrides := []envPair{
+		{"HTTP_PROXY", proxyURL},
+		{"http_proxy", proxyURL},
+		{"HTTPS_PROXY", proxyURL},
+		{"https_proxy", proxyURL},
+		{"ALL_PROXY", proxyURL},
+		{"all_proxy", proxyURL},
+		{"NO_PROXY", "localhost,127.0.0.1,::1"},
+		{"no_proxy", "localhost,127.0.0.1,::1"},
+		{"NODE_EXTRA_CA_CERTS", caPath},
+		{"SSL_CERT_FILE", caPath},
+		{"REQUESTS_CA_BUNDLE", caPath},
+		{"CURL_CA_BUNDLE", caPath},
+		{"DENO_CERT", caPath},
+	}
+	return mergeEnv(base, overrides)
+}
+
+// Close shuts down the proxy listeners, idle connections, and removes the temporary CA certificate file.
+func (p *Proxy) Close() error {
+	var closeErr error
+	p.once.Do(func() {
+		p.closing.Store(true)
+		_ = p.mitmListener.Close()
+		_ = p.proxyServer.Close()
+		_ = p.mitmServer.Close()
+		p.transport.CloseIdleConnections()
+		p.wg.Wait()
+		if err := p.ca.Close(); err != nil {
+			closeErr = err
+		}
+	})
+	return closeErr
+}
+
+func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		p.handleConnect(w, r)
+		return
+	}
+	p.forwardHTTP(w, r, r.URL.Scheme, r.URL.Host)
+}
+
+func (p *Proxy) handleMITMRequest(w http.ResponseWriter, r *http.Request) {
+	targetHost, _ := r.Context().Value(targetHostKey{}).(string)
+	if targetHost == "" {
+		targetHost = r.Host
+	}
+	if isWebSocketUpgrade(r) {
+		p.handleWebSocketTunnel(w, r, targetHost)
+		return
+	}
+	p.forwardHTTP(w, r, "https", targetHost)
+}
+
+func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, bufRW, err := hijacker.Hijack()
+	if err != nil {
+		return
+	}
+
+	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		_ = clientConn.Close()
+		return
+	}
+
+	var baseConn net.Conn = clientConn
+	if bufRW != nil && bufRW.Reader.Buffered() > 0 {
+		baseConn = &bufferedConn{Conn: clientConn, r: io.MultiReader(bufRW.Reader, clientConn)}
+	}
+
+	targetHost := r.Host
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			name := hello.ServerName
+			if name == "" {
+				name = targetHost
+			}
+			return p.ca.leafCertificate(name)
+		},
+	}
+
+	tlsConn := tls.Server(baseConn, tlsCfg)
+	hsCtx, cancel := context.WithTimeout(r.Context(), tlsHandshakeTimeout)
+	err = tlsConn.HandshakeContext(hsCtx)
+	cancel()
+	if err != nil {
+		_ = tlsConn.Close()
+		return
+	}
+
+	wrapped := &mitmConn{Conn: tlsConn, targetHost: targetHost}
+	if !p.mitmListener.enqueue(wrapped) {
+		_ = wrapped.Close()
+	}
+}
+
+func (p *Proxy) handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, targetHost string) {
+	start := time.Now()
+	trace := Trace{
+		Timestamp:      start,
+		Method:         r.Method,
+		URL:            "https://" + targetHost + r.URL.RequestURI(),
+		RequestHeaders: RedactHeaders(r.Header),
+		IsWebSocket:    true,
+	}
+	if r.Header.Get("Accept-Encoding") != "" {
+		trace.StrippedHeaders = []string{"Accept-Encoding"}
+	}
+
+	dialAddr := ensurePort(targetHost, "443")
+	serverName := stripPort(targetHost)
+	upConn, err := (&tls.Dialer{
+		NetDialer: p.dialer,
+		Config:    &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12},
+	}).DialContext(r.Context(), "tcp", dialAddr)
+	if err != nil {
+		trace.Duration = time.Since(start)
+		trace.Error = fmt.Sprintf("dial websocket upstream %s: %v", dialAddr, err)
+		p.emit(trace)
+		http.Error(w, trace.Error, http.StatusBadGateway)
+		return
+	}
+	defer upConn.Close()
+
+	outReq := r.Clone(r.Context())
+	outReq.Header.Del("Accept-Encoding")
+	outReq.RequestURI = ""
+	if err := outReq.Write(upConn); err != nil {
+		trace.Duration = time.Since(start)
+		trace.Error = fmt.Sprintf("write websocket upgrade: %v", err)
+		p.emit(trace)
+		http.Error(w, trace.Error, http.StatusBadGateway)
+		return
+	}
+
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		trace.Duration = time.Since(start)
+		trace.Error = "hijacking not supported for websocket"
+		p.emit(trace)
+		http.Error(w, trace.Error, http.StatusInternalServerError)
+		return
+	}
+	clientConn, bufRW, err := hijacker.Hijack()
+	if err != nil {
+		trace.Duration = time.Since(start)
+		trace.Error = fmt.Sprintf("hijack websocket client: %v", err)
+		p.emit(trace)
+		return
+	}
+	defer clientConn.Close()
+
+	var clientReader io.Reader = clientConn
+	if bufRW != nil && bufRW.Reader.Buffered() > 0 {
+		clientReader = io.MultiReader(bufRW.Reader, clientConn)
+	}
+
+	trace.Duration = time.Since(start)
+	p.emit(trace)
+
+	var wsWG sync.WaitGroup
+	wsWG.Add(2)
+	go func() {
+		defer wsWG.Done()
+		_, _ = io.Copy(upConn, clientReader)
+		if tc, ok := upConn.(interface{ CloseWrite() error }); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wsWG.Done()
+		_, _ = io.Copy(clientConn, upConn)
+		if tc, ok := clientConn.(interface{ CloseWrite() error }); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	wsWG.Wait()
+}
+
+func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host string) {
+	start := time.Now()
+	outURL := *r.URL
+	if scheme != "" {
+		outURL.Scheme = scheme
+	}
+	if outURL.Scheme == "" {
+		outURL.Scheme = "http"
+	}
+	if host != "" {
+		outURL.Host = host
+	}
+	if outURL.Host == "" {
+		outURL.Host = r.Host
+	}
+
+	trace := Trace{
+		Timestamp:      start,
+		Method:         r.Method,
+		URL:            outURL.String(),
+		RequestHeaders: RedactHeaders(r.Header),
+	}
+
+	outHeader := cloneAndStripHopByHop(r.Header)
+	if outHeader.Get("Accept-Encoding") != "" {
+		outHeader.Del("Accept-Encoding")
+		trace.StrippedHeaders = append(trace.StrippedHeaders, "Accept-Encoding")
+	}
+
+	var reqCap *captureReadCloser
+	var outBody io.ReadCloser
+	if r.Body != nil && r.Body != http.NoBody {
+		reqCap = newCaptureReadCloser(r.Body, p.maxCaptureBytes)
+		outBody = reqCap
+	}
+
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), outBody)
+	if err != nil {
+		trace.Duration = time.Since(start)
+		trace.Error = fmt.Sprintf("build upstream request: %v", err)
+		p.emit(trace)
+		http.Error(w, trace.Error, http.StatusBadGateway)
+		return
+	}
+	outReq.Header = outHeader
+	outReq.Host = r.Host
+	outReq.ContentLength = r.ContentLength
+
+	resp, err := p.transport.RoundTrip(outReq)
+	if reqCap != nil {
+		trace.RequestBody, trace.RequestBodyTruncated = reqCap.captured()
+	}
+	if err != nil {
+		trace.Duration = time.Since(start)
+		trace.Error = fmt.Sprintf("upstream roundtrip: %v", err)
+		p.emit(trace)
+		http.Error(w, trace.Error, http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	trace.StatusCode = resp.StatusCode
+	trace.Status = resp.Status
+	trace.ResponseHeaders = RedactHeaders(resp.Header)
+
+	copyResponseHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+
+	flusher, _ := w.(http.Flusher)
+	respBuf := newLimitedBuffer(p.maxCaptureBytes)
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			_, _ = respBuf.Write(buf[:n])
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				trace.Error = fmt.Sprintf("write response to agent: %v", writeErr)
+				break
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				trace.Error = fmt.Sprintf("read upstream response: %v", readErr)
+			}
+			break
+		}
+	}
+
+	trace.ResponseBody, trace.ResponseBodyTruncated = respBuf.result()
+	trace.Duration = time.Since(start)
+	p.emit(trace)
+}
+
+func (p *Proxy) emit(t Trace) {
+	if p.onTrace != nil {
+		p.onTrace(t)
+	}
+}
+
+type envPair struct {
+	key   string
+	value string
+}
+
+func mergeEnv(base []string, overrides []envPair) []string {
+	overrideLower := make(map[string]struct{}, len(overrides))
+	for _, kv := range overrides {
+		overrideLower[strings.ToLower(kv.key)] = struct{}{}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			out = append(out, entry)
+			continue
+		}
+		if _, drop := overrideLower[strings.ToLower(k)]; drop {
+			continue
+		}
+		out = append(out, entry)
+	}
+	for _, kv := range overrides {
+		out = append(out, kv.key+"="+kv.value)
+	}
+	return out
+}
+
+var hopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+func cloneAndStripHopByHop(src http.Header) http.Header {
+	dst := src.Clone()
+	// Remove any headers explicitly nominated by Connection before stripping Connection itself.
+	for _, connVal := range dst.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			if name := strings.TrimSpace(tok); name != "" {
+				dst.Del(name)
+			}
+		}
+	}
+	for _, h := range hopByHopHeaders {
+		dst.Del(h)
+	}
+	return dst
+}
+
+func copyResponseHeaders(dst, src http.Header) {
+	cleaned := cloneAndStripHopByHop(src)
+	for k, vals := range cleaned {
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func isWebSocketUpgrade(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
+}
+
+func stripPort(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return host
+}
+
+func ensurePort(host, defaultPort string) string {
+	if _, _, err := net.SplitHostPort(host); err == nil {
+		return host
+	}
+	return net.JoinHostPort(host, defaultPort)
+}
+
+type limitedBuffer struct {
+	mu        sync.Mutex
+	max       int
+	buf       bytes.Buffer
+	truncated bool
+}
+
+func newLimitedBuffer(maxBytes int) *limitedBuffer {
+	return &limitedBuffer{max: maxBytes}
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.max <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	remaining := b.max - b.buf.Len()
+	if remaining <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) result() (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String(), b.truncated
+}
+
+type captureReadCloser struct {
+	rc  io.ReadCloser
+	cap *limitedBuffer
+}
+
+func newCaptureReadCloser(rc io.ReadCloser, maxBytes int) *captureReadCloser {
+	return &captureReadCloser{
+		rc:  rc,
+		cap: newLimitedBuffer(maxBytes),
+	}
+}
+
+func (c *captureReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 {
+		_, _ = c.cap.Write(p[:n])
+	}
+	return n, err
+}
+
+func (c *captureReadCloser) Close() error {
+	return c.rc.Close()
+}
+
+func (c *captureReadCloser) captured() (string, bool) {
+	return c.cap.result()
+}
+
+type bufferedConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
+type mitmConn struct {
+	net.Conn
+	targetHost string
+}
+
+type chanListener struct {
+	addr   net.Addr
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newChanListener(addr net.Addr) *chanListener {
+	return &chanListener{
+		addr:   addr,
+		conns:  make(chan net.Conn, 64),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *chanListener) enqueue(c net.Conn) bool {
+	select {
+	case <-l.closed:
+		return false
+	case l.conns <- c:
+		return true
+	}
+}
+
+func (l *chanListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *chanListener) Close() error {
+	l.once.Do(func() {
+		close(l.closed)
+		for {
+			select {
+			case c := <-l.conns:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	})
+	return nil
+}
+
+func (l *chanListener) Addr() net.Addr {
+	return l.addr
+}

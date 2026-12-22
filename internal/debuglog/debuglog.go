@@ -5,17 +5,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Logger prints formatted 4-part request/agent debug traces to an output writer.
+// Logger prints formatted 4-part request/agent debug traces and optional MITM HTTP traces.
 type Logger struct {
-	enabled bool
-	mu      sync.Mutex
-	out     io.Writer
+	enabled     bool
+	mitmEnabled bool
+	mu          sync.Mutex
+	out         io.Writer
 }
 
 // New creates a debug logger writing to os.Stdout when enabled.
@@ -37,6 +39,100 @@ func NewWithWriter(enabled bool, w io.Writer) *Logger {
 // Enabled reports whether debug tracing is active.
 func (l *Logger) Enabled() bool {
 	return l != nil && l.enabled
+}
+
+// SetMITMEnabled toggles MITM HTTP trace printing independently of -debug.
+func (l *Logger) SetMITMEnabled(enabled bool) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.mitmEnabled = enabled
+	l.mu.Unlock()
+}
+
+// MITMEnabled reports whether MITM HTTP tracing is active.
+func (l *Logger) MITMEnabled() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.mitmEnabled
+}
+
+// MITMTrace holds one captured upstream HTTP(S) exchange between an agent subprocess and AI backend.
+type MITMTrace struct {
+	Timestamp             time.Time
+	Agent                 string
+	ConversationID        string
+	Method                string
+	URL                   string
+	RequestHeaders        http.Header
+	StrippedHeaders       []string
+	RequestBody           string
+	RequestBodyTruncated  bool
+	StatusCode            int
+	Status                string
+	ResponseHeaders       http.Header
+	ResponseBody          string
+	ResponseBodyTruncated bool
+	Duration              time.Duration
+	Error                 string
+	IsWebSocket           bool
+}
+
+// PrintMITMTrace prints an upstream HTTP(S) request/response pair when -debug-mitm is enabled.
+func (l *Logger) PrintMITMTrace(t MITMTrace) {
+	if !l.MITMEnabled() {
+		return
+	}
+	ts := t.Timestamp
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n==================== [MITM %s] agent=%q conv=%q %s %s (%s) ====================\n",
+		ts.Format("2006-01-02 15:04:05.000"), t.Agent, t.ConversationID, t.Method, t.URL, t.Duration.Round(time.Millisecond))
+	if t.IsWebSocket {
+		b.WriteString("Type: WebSocket upgrade tunnel (frames not decoded)\n")
+	}
+	if len(t.StrippedHeaders) > 0 {
+		fmt.Fprintf(&b, "Stripped Outbound Headers: %s\n", strings.Join(t.StrippedHeaders, ", "))
+	}
+	writeSection(&b, "1. Agent 发出的 HTTP 请求头 (Request Headers)", t.RequestHeaders)
+	if t.RequestBody != "" {
+		writeBodySection(&b, "2. Agent 发出的 HTTP Body (Request Body)", t.RequestBody, t.RequestBodyTruncated)
+	}
+	if t.StatusCode > 0 || len(t.ResponseHeaders) > 0 {
+		statusLine := t.Status
+		if statusLine == "" {
+			statusLine = fmt.Sprintf("%d", t.StatusCode)
+		}
+		fmt.Fprintf(&b, "--- 3. 上游 HTTP 响应头 (Response Headers: %s) ---\n", statusLine)
+		b.WriteString(formatFriendlyJSON(t.ResponseHeaders))
+		b.WriteByte('\n')
+	}
+	if t.ResponseBody != "" {
+		writeBodySection(&b, "4. 上游 HTTP 响应 Body (Response Body)", t.ResponseBody, t.ResponseBodyTruncated)
+	}
+	if t.Error != "" {
+		fmt.Fprintf(&b, "--- Error ---\n%s\n", t.Error)
+	}
+	b.WriteString("===========================================================================================\n")
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, _ = io.WriteString(l.out, b.String())
+}
+
+func writeBodySection(b *strings.Builder, title, body string, truncated bool) {
+	if truncated {
+		title += " [truncated]"
+	}
+	fmt.Fprintf(b, "--- %s ---\n", title)
+	b.WriteString(formatFriendlyJSON(body))
+	b.WriteByte('\n')
 }
 
 // Trace holds the four sections required by -debug for a single API request.

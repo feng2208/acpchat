@@ -1377,3 +1377,27 @@ func assertValidationResult(t *testing.T, got, wantErr error, wantExact string) 
 		t.Fatalf("ValidateSessionAccess() error text = %q, want %q", got.Error(), wantExact)
 	}
 }
+
+func TestWorkerMITMLifecycle(t *testing.T) {
+	var dbgBuf bytes.Buffer
+	dbg := debuglog.NewWithWriter(false, &dbgBuf)
+	dbg.SetMITMEnabled(true)
+
+	w, _ := newTestWorkerWithDebug(t, "resume", 0, 2, 2*time.Second, config.DelayRange{Min: 0, Max: 0, Set: true}, dbg)
+	w.procMu.Lock()
+	proxy := w.mitm
+	w.procMu.Unlock()
+	if proxy == nil {
+		t.Fatal("expected w.mitm initialized when SetMITMEnabled(true)")
+	}
+	caPath := proxy.CACertPath()
+	if _, err := os.Stat(caPath); err != nil {
+		t.Fatalf("expected CA cert to exist while running: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if _, err := os.Stat(caPath); !os.IsNotExist(err) {
+		t.Fatalf("expected CA cert removed on Close, got err=%v", err)
+	}
+}

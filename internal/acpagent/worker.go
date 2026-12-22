@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand/v2"
 	"os/exec"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"acpchat/internal/config"
 	"acpchat/internal/debuglog"
+	"acpchat/internal/mitm"
 	"acpchat/internal/store"
 )
 
@@ -100,14 +102,16 @@ type AgentWorker struct {
 	liveSessions map[string]*liveSessionState // sessionID -> cached live session state
 	deadCh       chan struct{}
 	restartedCh  chan struct{}
+	mitm         *mitm.Proxy
 
-	closing    atomic.Bool
-	beginOnce  sync.Once
-	closeOnce  sync.Once
-	stopCh     chan struct{}
-	stopCtx    context.Context
-	stopCancel context.CancelFunc
-	wg         sync.WaitGroup
+	activeConvID atomic.Pointer[string]
+	closing      atomic.Bool
+	beginOnce    sync.Once
+	closeOnce    sync.Once
+	stopCh       chan struct{}
+	stopCtx      context.Context
+	stopCancel   context.CancelFunc
+	wg           sync.WaitGroup
 }
 
 type liveSessionState struct {
@@ -141,13 +145,65 @@ func NewAgentWorker(cfg config.AgentConfig, st *store.Store, globalQueueSize int
 
 // Start spawns the agent process, completes ACP Initialize, and starts the LIFO worker and monitor loops.
 func (w *AgentWorker) Start(ctx context.Context) error {
+	if w.debug.MITMEnabled() {
+		proxy, err := mitm.New(w.emitMITMTrace)
+		if err != nil {
+			return fmt.Errorf("start mitm proxy for agent %q: %w", w.cfg.Name, err)
+		}
+		w.procMu.Lock()
+		w.mitm = proxy
+		w.procMu.Unlock()
+		log.Printf("[agent:%s] mitm debug proxy enabled at %s (ca=%s)", w.cfg.Name, proxy.URL(), proxy.CACertPath())
+	}
 	if err := w.spawnAndInit(ctx); err != nil {
+		w.closeMITM()
 		return err
 	}
 	w.wg.Add(2)
 	go w.monitorLoop()
 	go w.workerLoop()
 	return nil
+}
+
+func (w *AgentWorker) closeMITM() {
+	w.procMu.Lock()
+	proxy := w.mitm
+	w.mitm = nil
+	w.procMu.Unlock()
+	if proxy != nil {
+		if err := proxy.Close(); err != nil {
+			log.Printf("[agent:%s] close mitm proxy: %v", w.cfg.Name, err)
+		}
+	}
+}
+
+func (w *AgentWorker) emitMITMTrace(t mitm.Trace) {
+	w.debug.PrintMITMTrace(debuglog.MITMTrace{
+		Timestamp:             t.Timestamp,
+		Agent:                 w.cfg.Name,
+		ConversationID:        w.currentConversationID(),
+		Method:                t.Method,
+		URL:                   t.URL,
+		RequestHeaders:        t.RequestHeaders,
+		StrippedHeaders:       t.StrippedHeaders,
+		RequestBody:           t.RequestBody,
+		RequestBodyTruncated:  t.RequestBodyTruncated,
+		StatusCode:            t.StatusCode,
+		Status:                t.Status,
+		ResponseHeaders:       t.ResponseHeaders,
+		ResponseBody:          t.ResponseBody,
+		ResponseBodyTruncated: t.ResponseBodyTruncated,
+		Duration:              t.Duration,
+		Error:                 t.Error,
+		IsWebSocket:           t.IsWebSocket,
+	})
+}
+
+func (w *AgentWorker) currentConversationID() string {
+	if p := w.activeConvID.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 func (w *AgentWorker) beginClose() {
@@ -192,6 +248,7 @@ func (w *AgentWorker) Close() error {
 		}
 
 		w.wg.Wait()
+		w.closeMITM()
 	})
 	return nil
 }
@@ -240,6 +297,9 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
+	convID := req.ConversationID
+	w.activeConvID.Store(&convID)
+	defer w.activeConvID.Store(nil)
 	conn, caps, err := w.waitForConnection(ctx)
 	if err != nil {
 		return nil, false, fmt.Errorf("%w: %v", ErrAgentDisconnected, err)

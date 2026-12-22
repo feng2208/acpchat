@@ -21,6 +21,7 @@ import (
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to YAML configuration file")
 	debug := flag.Bool("debug", false, "print formatted 4-part request/agent/response traces to terminal")
+	debugMITM := flag.Bool("debug-mitm", false, "start loopback MITM proxy for agent subprocesses and print redacted upstream HTTP traces")
 	flag.Parse()
 
 	cfg, err := config.Load(*configPath)
@@ -42,6 +43,7 @@ func main() {
 	defer stop()
 
 	dbg := debuglog.New(*debug)
+	dbg.SetMITMEnabled(*debugMITM)
 	manager, err := acpagent.NewManager(rootCtx, cfg, st, dbg)
 	if err != nil {
 		log.Fatalf("start agents: %v", err)
@@ -61,7 +63,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("acpchat listening on http://%s (models=%v, debug=%v)", cfg.Listen, cfg.ModelIDs(), *debug)
+		log.Printf("acpchat listening on http://%s (models=%v, debug=%v, debug_mitm=%v)", cfg.Listen, cfg.ModelIDs(), *debug, *debugMITM)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
