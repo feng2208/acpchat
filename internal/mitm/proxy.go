@@ -81,8 +81,8 @@ func New(onTrace func(Trace)) (*Proxy, error) {
 	}
 	transport := &http.Transport{
 		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		DisableCompression:    true, // Ensure Accept-Encoding is actually absent on the wire.
+		ForceAttemptHTTP2:     false, // Match opencode HTTP/1.1 ALPN.
+		DisableCompression:    true,  // Preserve Accept-Encoding verbatim and avoid altering response headers.
 		MaxIdleConns:          32,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
@@ -98,6 +98,7 @@ func New(onTrace func(Trace)) (*Proxy, error) {
 		onTrace:         onTrace,
 		maxCaptureBytes: defaultMaxCaptureBytes,
 	}
+	transport.DialTLSContext = p.dialTLSWithFingerprint
 
 	p.proxyServer = &http.Server{
 		Handler:           http.HandlerFunc(p.handleProxy),
@@ -261,11 +262,7 @@ func (p *Proxy) handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, ta
 	}
 
 	dialAddr := ensurePort(targetHost, "443")
-	serverName := stripPort(targetHost)
-	upConn, err := (&tls.Dialer{
-		NetDialer: p.dialer,
-		Config:    &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12},
-	}).DialContext(r.Context(), "tcp", dialAddr)
+	upConn, err := p.dialTLSWithFingerprint(r.Context(), "tcp", dialAddr)
 	if err != nil {
 		msg := fmt.Sprintf("dial websocket upstream %s: %v", dialAddr, err)
 		if shouldTrace {

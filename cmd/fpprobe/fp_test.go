@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/md5"
 	"crypto/tls"
@@ -16,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 
 	"acpchat/internal/mitm"
 )
@@ -284,4 +287,67 @@ func TestProbeServerEndToEndHTTP1(t *testing.T) {
 	if strings.Contains(string(body), "top-secret") || strings.Contains(string(body), "secret-cookie") {
 		t.Fatalf("expected secrets redacted in HTTP/1.1 probe output:\n%s", string(body))
 	}
+}
+
+func TestOpencodeUTLSFingerprintExactMatch(t *testing.T) {
+	t.Parallel()
+
+	srv, pool := startTestProbe(t)
+	rawConn, err := net.DialTimeout("tcp", srv.ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+
+	uconn := utls.UClient(rawConn, &utls.Config{
+		ServerName: "opencode.ai",
+		RootCAs:    pool,
+		MinVersion: utls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+	}, utls.HelloCustom)
+	if err := uconn.ApplyPreset(mitm.NewOpencodeClientHelloSpec()); err != nil {
+		t.Fatalf("ApplyPreset failed: %v", err)
+	}
+	if err := uconn.Handshake(); err != nil {
+		t.Fatalf("utls Handshake failed: %v", err)
+	}
+	defer uconn.Close()
+
+	_, _ = io.WriteString(uconn, "GET / HTTP/1.1\r\nHost: opencode.ai\r\nConnection: close\r\n\r\n")
+	resp, err := http.ReadResponse(newBufReader(uconn), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	var ev ProbeEvent
+	if err := json.Unmarshal(body, &ev); err != nil {
+		t.Fatalf("invalid probe JSON: %v\n%s", err, string(body))
+	}
+
+	const (
+		wantJA3     = "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43,4588-29-23-24,0"
+		wantJA3Hash = "1523504b38f0fae0d881d4b6554aac1b"
+		wantJA4     = "t13d1713h1_5b57614c22b0_7f527383e249"
+	)
+	if ev.TLS == nil {
+		t.Fatal("missing TLS fingerprint in probe event")
+	}
+	if ev.TLS.JA3 != wantJA3 {
+		t.Fatalf("JA3 mismatch:\ngot:  %s\nwant: %s", ev.TLS.JA3, wantJA3)
+	}
+	if ev.TLS.JA3Hash != wantJA3Hash {
+		t.Fatalf("JA3Hash = %q, want %q", ev.TLS.JA3Hash, wantJA3Hash)
+	}
+	if ev.TLS.JA4 != wantJA4 {
+		t.Fatalf("JA4 = %q, want %q", ev.TLS.JA4, wantJA4)
+	}
+	if ev.TLS.NegotiatedALPN != "http/1.1" {
+		t.Fatalf("NegotiatedALPN = %q, want http/1.1", ev.TLS.NegotiatedALPN)
+	}
+}
+
+func newBufReader(r io.Reader) *bufio.Reader {
+	return bufio.NewReader(r)
 }
