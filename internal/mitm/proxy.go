@@ -3,6 +3,7 @@ package mitm
 import (
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -61,7 +62,7 @@ type Proxy struct {
 }
 
 // New starts a loopback MITM proxy on 127.0.0.1 with an ephemeral in-memory root CA.
-// Outbound requests strip Accept-Encoding (with DisableCompression enabled) so upstream returns plaintext.
+// Outbound requests preserve Accept-Encoding verbatim (with DisableCompression enabled) and decode gzip/deflate only for trace logging.
 func New(onTrace func(Trace)) (*Proxy, error) {
 	ca, err := newEphemCA()
 	if err != nil {
@@ -257,9 +258,6 @@ func (p *Proxy) handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, ta
 			RequestHeaders: RedactHeaders(r.Header),
 			IsWebSocket:    true,
 		}
-		if r.Header.Get("Accept-Encoding") != "" {
-			trace.StrippedHeaders = []string{"Accept-Encoding"}
-		}
 	}
 
 	dialAddr := ensurePort(targetHost, "443")
@@ -281,9 +279,6 @@ func (p *Proxy) handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, ta
 	defer upConn.Close()
 
 	outReq := r.Clone(r.Context())
-	if shouldTrace {
-		outReq.Header.Del("Accept-Encoding")
-	}
 	outReq.RequestURI = ""
 	if err := outReq.Write(upConn); err != nil {
 		msg := fmt.Sprintf("write websocket upgrade: %v", err)
@@ -377,10 +372,6 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 	}
 
 	outHeader := cloneAndStripHopByHop(r.Header)
-	if shouldTrace && outHeader.Get("Accept-Encoding") != "" {
-		outHeader.Del("Accept-Encoding")
-		trace.StrippedHeaders = append(trace.StrippedHeaders, "Accept-Encoding")
-	}
 
 	var reqCap *captureReadCloser
 	outBody := r.Body
@@ -466,7 +457,13 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 	}
 
 	if shouldTrace {
-		trace.ResponseBody, trace.ResponseBodyTruncated = respBuf.result()
+		rawResp, respTrunc := respBuf.bytes()
+		trace.ResponseBody, trace.ResponseBodyTruncated = decodeBodyForLog(
+			rawResp,
+			resp.Header.Get("Content-Encoding"),
+			respTrunc,
+			p.maxCaptureBytes,
+		)
 		trace.Duration = time.Since(start)
 		p.emit(trace)
 	}
@@ -547,36 +544,61 @@ func shouldTraceURL(rawURL string) bool {
 	return strings.Contains(rawURL, traceURLSubstring)
 }
 
-func hasGzipEncoding(contentEncoding string) bool {
-	for _, part := range strings.Split(contentEncoding, ",") {
-		if strings.EqualFold(strings.TrimSpace(part), "gzip") {
-			return true
-		}
+func parseContentEncodings(contentEncoding string) []string {
+	if strings.TrimSpace(contentEncoding) == "" {
+		return nil
 	}
-	return false
+	parts := strings.Split(contentEncoding, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		enc := strings.ToLower(strings.TrimSpace(part))
+		if enc == "" || enc == "identity" {
+			continue
+		}
+		out = append(out, enc)
+	}
+	return out
 }
 
 func decodeBodyForLog(raw []byte, contentEncoding string, capturedTrunc bool, maxBytes int) (string, bool) {
-	if !hasGzipEncoding(contentEncoding) || len(raw) == 0 {
+	encs := parseContentEncodings(contentEncoding)
+	if len(encs) == 0 || len(raw) == 0 {
 		return string(raw), capturedTrunc
 	}
+	encLabel := strings.Join(encs, ", ")
 	if capturedTrunc {
-		return fmt.Sprintf("[gzip body truncated at %d bytes; cannot decompress]", len(raw)), true
+		return fmt.Sprintf("[%s body truncated at %d bytes; cannot decompress]", encLabel, len(raw)), true
 	}
-	gzr, err := gzip.NewReader(bytes.NewReader(raw))
-	if err != nil {
-		return fmt.Sprintf("[gzip decompress failed: %v]", err), capturedTrunc
+	// Decode in reverse order of applied encodings (RFC 9110).
+	data := raw
+	for i := len(encs) - 1; i >= 0; i-- {
+		enc := encs[i]
+		var (
+			r   io.ReadCloser
+			err error
+		)
+		switch enc {
+		case "gzip", "x-gzip":
+			r, err = gzip.NewReader(bytes.NewReader(data))
+		case "deflate":
+			r, err = zlib.NewReader(bytes.NewReader(data))
+		default:
+			return fmt.Sprintf("[compressed body (%s, %d bytes); decompression not supported]", encLabel, len(raw)), false
+		}
+		if err != nil {
+			return fmt.Sprintf("[%s decompress failed: %v]", enc, err), capturedTrunc
+		}
+		decoded, readErr := io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
+		_ = r.Close()
+		if readErr != nil {
+			return fmt.Sprintf("[%s decompress failed: %v]", enc, readErr), capturedTrunc
+		}
+		if len(decoded) > maxBytes {
+			return string(decoded[:maxBytes]), true
+		}
+		data = decoded
 	}
-	defer gzr.Close()
-
-	decoded, err := io.ReadAll(io.LimitReader(gzr, int64(maxBytes)+1))
-	if err != nil {
-		return fmt.Sprintf("[gzip decompress failed: %v]", err), capturedTrunc
-	}
-	if len(decoded) > maxBytes {
-		return string(decoded[:maxBytes]), true
-	}
-	return string(decoded), false
+	return string(data), false
 }
 
 func isWebSocketUpgrade(r *http.Request) bool {

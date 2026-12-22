@@ -3,6 +3,7 @@ package mitm
 import (
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -12,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -88,7 +88,7 @@ func newTestProxyClient(t *testing.T, p *Proxy, upstream *httptest.Server) *http
 	}
 }
 
-func TestProxyHTTPSCaptureStripsAcceptEncoding(t *testing.T) {
+func TestProxyHTTPSCapturePreservesAcceptEncoding(t *testing.T) {
 	t.Parallel()
 
 	var (
@@ -146,8 +146,8 @@ func TestProxyHTTPSCaptureStripsAcceptEncoding(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-	if gotUpstreamAE != "" {
-		t.Fatalf("upstream Accept-Encoding = %q, want empty", gotUpstreamAE)
+	if gotUpstreamAE != "gzip, br, zstd" {
+		t.Fatalf("upstream Accept-Encoding = %q, want verbatim %q", gotUpstreamAE, "gzip, br, zstd")
 	}
 	if gotUpstreamAuth != "Bearer sk-real-secret" {
 		t.Fatalf("upstream Authorization mutated: %q", gotUpstreamAuth)
@@ -172,8 +172,8 @@ func TestProxyHTTPSCaptureStripsAcceptEncoding(t *testing.T) {
 	assertHeaderVal(t, tr.RequestHeaders, "Authorization", "Bearer [REDACTED]")
 	assertHeaderVal(t, tr.RequestHeaders, "Cookie", "[REDACTED]")
 	assertHeaderVal(t, tr.ResponseHeaders, "Set-Cookie", "[REDACTED]")
-	if !slices.Contains(tr.StrippedHeaders, "Accept-Encoding") {
-		t.Fatalf("expected Accept-Encoding in StrippedHeaders, got %v", tr.StrippedHeaders)
+	if len(tr.StrippedHeaders) != 0 {
+		t.Fatalf("expected no stripped headers, got %v", tr.StrippedHeaders)
 	}
 	if tr.RequestBody != `{"model":"demo"}` {
 		t.Fatalf("trace request body = %q", tr.RequestBody)
@@ -454,6 +454,8 @@ func TestDecodeBodyForLog(t *testing.T) {
 	t.Parallel()
 
 	gzHello := gzipCompress(t, "hello world")
+	deflateHello := zlibCompress(t, "hello deflate")
+	multiHello := gzipCompressBytes(t, zlibCompress(t, "hello multi"))
 	tests := []struct {
 		name      string
 		raw       []byte
@@ -467,7 +469,10 @@ func TestDecodeBodyForLog(t *testing.T) {
 		{name: "plain text", raw: []byte(`{"a":1}`), encoding: "", maxBytes: 100, wantExact: `{"a":1}`},
 		{name: "gzip valid", raw: gzHello, encoding: "gzip", maxBytes: 100, wantExact: "hello world"},
 		{name: "gzip uppercase", raw: gzHello, encoding: "GZIP", maxBytes: 100, wantExact: "hello world"},
-		{name: "gzip multi encoding", raw: gzHello, encoding: "deflate, gzip", maxBytes: 100, wantExact: "hello world"},
+		{name: "deflate valid", raw: deflateHello, encoding: "deflate", maxBytes: 100, wantExact: "hello deflate"},
+		{name: "multi encoding deflate then gzip", raw: multiHello, encoding: "deflate, gzip", maxBytes: 100, wantExact: "hello multi"},
+		{name: "unsupported br", raw: []byte{0x01, 0x02}, encoding: "br", maxBytes: 100, wantSub: "decompression not supported"},
+		{name: "unsupported zstd", raw: []byte{0x28, 0xb5}, encoding: "zstd", maxBytes: 100, wantSub: "decompression not supported"},
 		{name: "gzip invalid bytes", raw: []byte("not-gzip"), encoding: "gzip", maxBytes: 100, wantSub: "gzip decompress failed"},
 		{name: "gzip truncated input", raw: gzHello[:4], encoding: "gzip", truncIn: true, maxBytes: 100, wantSub: "truncated", wantTrunc: true},
 		{name: "gzip exceeds maxBytes", raw: gzHello, encoding: "gzip", maxBytes: 5, wantExact: "hello", wantTrunc: true},
@@ -488,5 +493,83 @@ func TestDecodeBodyForLog(t *testing.T) {
 				t.Fatalf("got = %q, want substring %q", got, tc.wantSub)
 			}
 		})
+	}
+}
+
+func gzipCompressBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(data); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func zlibCompress(t *testing.T, data string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	if _, err := zw.Write([]byte(data)); err != nil {
+		t.Fatalf("zlib write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zlib close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestProxyDecompressesGzipResponseBody(t *testing.T) {
+	t.Parallel()
+
+	const wantJSON = `{"id":"resp-1","choices":[{"message":{"content":"hello from gzip response"}}]}`
+	gzResp := gzipCompress(t, wantJSON)
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(gzResp)
+	}))
+	defer upstream.Close()
+
+	traceCh := make(chan Trace, 1)
+	p, err := New(func(tr Trace) { traceCh <- tr })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	client := newTestProxyClient(t, p, upstream)
+	req, err := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", strings.NewReader(`{"model":"demo"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Encoding", "gzip")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request failed: %v", err)
+	}
+	gotClientRaw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("client Content-Encoding = %q, want gzip", resp.Header.Get("Content-Encoding"))
+	}
+	if !bytes.Equal(gotClientRaw, gzResp) {
+		t.Fatal("client did not receive original gzip response bytes")
+	}
+
+	select {
+	case tr := <-traceCh:
+		if tr.ResponseBody != wantJSON || tr.ResponseBodyTruncated {
+			t.Fatalf("trace ResponseBody = (%q, trunc=%v), want (%q, false)", tr.ResponseBody, tr.ResponseBodyTruncated, wantJSON)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for gzip response trace")
 	}
 }
