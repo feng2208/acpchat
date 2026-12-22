@@ -2,6 +2,7 @@ package mitm
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -18,6 +19,7 @@ import (
 const (
 	defaultMaxCaptureBytes = 4 << 20 // 4 MiB per request/response body log
 	tlsHandshakeTimeout    = 10 * time.Second
+	traceURLSubstring      = "/chat/completions"
 )
 
 type targetHostKey struct{}
@@ -244,15 +246,20 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 func (p *Proxy) handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, targetHost string) {
 	start := time.Now()
-	trace := Trace{
-		Timestamp:      start,
-		Method:         r.Method,
-		URL:            "https://" + targetHost + r.URL.RequestURI(),
-		RequestHeaders: RedactHeaders(r.Header),
-		IsWebSocket:    true,
-	}
-	if r.Header.Get("Accept-Encoding") != "" {
-		trace.StrippedHeaders = []string{"Accept-Encoding"}
+	fullURL := "https://" + targetHost + r.URL.RequestURI()
+	shouldTrace := shouldTraceURL(fullURL)
+	var trace Trace
+	if shouldTrace {
+		trace = Trace{
+			Timestamp:      start,
+			Method:         r.Method,
+			URL:            fullURL,
+			RequestHeaders: RedactHeaders(r.Header),
+			IsWebSocket:    true,
+		}
+		if r.Header.Get("Accept-Encoding") != "" {
+			trace.StrippedHeaders = []string{"Accept-Encoding"}
+		}
 	}
 
 	dialAddr := ensurePort(targetHost, "443")
@@ -262,38 +269,51 @@ func (p *Proxy) handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, ta
 		Config:    &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12},
 	}).DialContext(r.Context(), "tcp", dialAddr)
 	if err != nil {
-		trace.Duration = time.Since(start)
-		trace.Error = fmt.Sprintf("dial websocket upstream %s: %v", dialAddr, err)
-		p.emit(trace)
-		http.Error(w, trace.Error, http.StatusBadGateway)
+		msg := fmt.Sprintf("dial websocket upstream %s: %v", dialAddr, err)
+		if shouldTrace {
+			trace.Duration = time.Since(start)
+			trace.Error = msg
+			p.emit(trace)
+		}
+		http.Error(w, msg, http.StatusBadGateway)
 		return
 	}
 	defer upConn.Close()
 
 	outReq := r.Clone(r.Context())
-	outReq.Header.Del("Accept-Encoding")
+	if shouldTrace {
+		outReq.Header.Del("Accept-Encoding")
+	}
 	outReq.RequestURI = ""
 	if err := outReq.Write(upConn); err != nil {
-		trace.Duration = time.Since(start)
-		trace.Error = fmt.Sprintf("write websocket upgrade: %v", err)
-		p.emit(trace)
-		http.Error(w, trace.Error, http.StatusBadGateway)
+		msg := fmt.Sprintf("write websocket upgrade: %v", err)
+		if shouldTrace {
+			trace.Duration = time.Since(start)
+			trace.Error = msg
+			p.emit(trace)
+		}
+		http.Error(w, msg, http.StatusBadGateway)
 		return
 	}
 
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
-		trace.Duration = time.Since(start)
-		trace.Error = "hijacking not supported for websocket"
-		p.emit(trace)
-		http.Error(w, trace.Error, http.StatusInternalServerError)
+		msg := "hijacking not supported for websocket"
+		if shouldTrace {
+			trace.Duration = time.Since(start)
+			trace.Error = msg
+			p.emit(trace)
+		}
+		http.Error(w, msg, http.StatusInternalServerError)
 		return
 	}
 	clientConn, bufRW, err := hijacker.Hijack()
 	if err != nil {
-		trace.Duration = time.Since(start)
-		trace.Error = fmt.Sprintf("hijack websocket client: %v", err)
-		p.emit(trace)
+		if shouldTrace {
+			trace.Duration = time.Since(start)
+			trace.Error = fmt.Sprintf("hijack websocket client: %v", err)
+			p.emit(trace)
+		}
 		return
 	}
 	defer clientConn.Close()
@@ -303,8 +323,10 @@ func (p *Proxy) handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, ta
 		clientReader = io.MultiReader(bufRW.Reader, clientConn)
 	}
 
-	trace.Duration = time.Since(start)
-	p.emit(trace)
+	if shouldTrace {
+		trace.Duration = time.Since(start)
+		p.emit(trace)
+	}
 
 	var wsWG sync.WaitGroup
 	wsWG.Add(2)
@@ -341,32 +363,41 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 		outURL.Host = r.Host
 	}
 
-	trace := Trace{
-		Timestamp:      start,
-		Method:         r.Method,
-		URL:            outURL.String(),
-		RequestHeaders: RedactHeaders(r.Header),
+	fullURL := outURL.String()
+	shouldTrace := shouldTraceURL(fullURL)
+
+	var trace Trace
+	if shouldTrace {
+		trace = Trace{
+			Timestamp:      start,
+			Method:         r.Method,
+			URL:            fullURL,
+			RequestHeaders: RedactHeaders(r.Header),
+		}
 	}
 
 	outHeader := cloneAndStripHopByHop(r.Header)
-	if outHeader.Get("Accept-Encoding") != "" {
+	if shouldTrace && outHeader.Get("Accept-Encoding") != "" {
 		outHeader.Del("Accept-Encoding")
 		trace.StrippedHeaders = append(trace.StrippedHeaders, "Accept-Encoding")
 	}
 
 	var reqCap *captureReadCloser
-	var outBody io.ReadCloser
-	if r.Body != nil && r.Body != http.NoBody {
+	outBody := r.Body
+	if shouldTrace && r.Body != nil && r.Body != http.NoBody {
 		reqCap = newCaptureReadCloser(r.Body, p.maxCaptureBytes)
 		outBody = reqCap
 	}
 
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), outBody)
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, fullURL, outBody)
 	if err != nil {
-		trace.Duration = time.Since(start)
-		trace.Error = fmt.Sprintf("build upstream request: %v", err)
-		p.emit(trace)
-		http.Error(w, trace.Error, http.StatusBadGateway)
+		msg := fmt.Sprintf("build upstream request: %v", err)
+		if shouldTrace {
+			trace.Duration = time.Since(start)
+			trace.Error = msg
+			p.emit(trace)
+		}
+		http.Error(w, msg, http.StatusBadGateway)
 		return
 	}
 	outReq.Header = outHeader
@@ -375,33 +406,51 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 
 	resp, err := p.transport.RoundTrip(outReq)
 	if reqCap != nil {
-		trace.RequestBody, trace.RequestBodyTruncated = reqCap.captured()
+		rawReq, reqTrunc := reqCap.capturedBytes()
+		trace.RequestBody, trace.RequestBodyTruncated = decodeBodyForLog(
+			rawReq,
+			r.Header.Get("Content-Encoding"),
+			reqTrunc,
+			p.maxCaptureBytes,
+		)
 	}
 	if err != nil {
-		trace.Duration = time.Since(start)
-		trace.Error = fmt.Sprintf("upstream roundtrip: %v", err)
-		p.emit(trace)
-		http.Error(w, trace.Error, http.StatusBadGateway)
+		msg := fmt.Sprintf("upstream roundtrip: %v", err)
+		if shouldTrace {
+			trace.Duration = time.Since(start)
+			trace.Error = msg
+			p.emit(trace)
+		}
+		http.Error(w, msg, http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
-	trace.StatusCode = resp.StatusCode
-	trace.Status = resp.Status
-	trace.ResponseHeaders = RedactHeaders(resp.Header)
+	if shouldTrace {
+		trace.StatusCode = resp.StatusCode
+		trace.Status = resp.Status
+		trace.ResponseHeaders = RedactHeaders(resp.Header)
+	}
 
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 
 	flusher, _ := w.(http.Flusher)
-	respBuf := newLimitedBuffer(p.maxCaptureBytes)
+	var respBuf *limitedBuffer
+	if shouldTrace {
+		respBuf = newLimitedBuffer(p.maxCaptureBytes)
+	}
 	buf := make([]byte, 32*1024)
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
-			_, _ = respBuf.Write(buf[:n])
+			if respBuf != nil {
+				_, _ = respBuf.Write(buf[:n])
+			}
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				trace.Error = fmt.Sprintf("write response to agent: %v", writeErr)
+				if shouldTrace {
+					trace.Error = fmt.Sprintf("write response to agent: %v", writeErr)
+				}
 				break
 			}
 			if flusher != nil {
@@ -409,16 +458,18 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 			}
 		}
 		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) {
+			if !errors.Is(readErr, io.EOF) && shouldTrace {
 				trace.Error = fmt.Sprintf("read upstream response: %v", readErr)
 			}
 			break
 		}
 	}
 
-	trace.ResponseBody, trace.ResponseBodyTruncated = respBuf.result()
-	trace.Duration = time.Since(start)
-	p.emit(trace)
+	if shouldTrace {
+		trace.ResponseBody, trace.ResponseBodyTruncated = respBuf.result()
+		trace.Duration = time.Since(start)
+		p.emit(trace)
+	}
 }
 
 func (p *Proxy) emit(t Trace) {
@@ -492,6 +543,42 @@ func copyResponseHeaders(dst, src http.Header) {
 	}
 }
 
+func shouldTraceURL(rawURL string) bool {
+	return strings.Contains(rawURL, traceURLSubstring)
+}
+
+func hasGzipEncoding(contentEncoding string) bool {
+	for _, part := range strings.Split(contentEncoding, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), "gzip") {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeBodyForLog(raw []byte, contentEncoding string, capturedTrunc bool, maxBytes int) (string, bool) {
+	if !hasGzipEncoding(contentEncoding) || len(raw) == 0 {
+		return string(raw), capturedTrunc
+	}
+	if capturedTrunc {
+		return fmt.Sprintf("[gzip body truncated at %d bytes; cannot decompress]", len(raw)), true
+	}
+	gzr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Sprintf("[gzip decompress failed: %v]", err), capturedTrunc
+	}
+	defer gzr.Close()
+
+	decoded, err := io.ReadAll(io.LimitReader(gzr, int64(maxBytes)+1))
+	if err != nil {
+		return fmt.Sprintf("[gzip decompress failed: %v]", err), capturedTrunc
+	}
+	if len(decoded) > maxBytes {
+		return string(decoded[:maxBytes]), true
+	}
+	return string(decoded), false
+}
+
 func isWebSocketUpgrade(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
 }
@@ -552,6 +639,14 @@ func (b *limitedBuffer) result() (string, bool) {
 	return b.buf.String(), b.truncated
 }
 
+func (b *limitedBuffer) bytes() ([]byte, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cp := make([]byte, b.buf.Len())
+	copy(cp, b.buf.Bytes())
+	return cp, b.truncated
+}
+
 type captureReadCloser struct {
 	rc  io.ReadCloser
 	cap *limitedBuffer
@@ -576,8 +671,8 @@ func (c *captureReadCloser) Close() error {
 	return c.rc.Close()
 }
 
-func (c *captureReadCloser) captured() (string, bool) {
-	return c.cap.result()
+func (c *captureReadCloser) capturedBytes() ([]byte, bool) {
+	return c.cap.bytes()
 }
 
 type bufferedConn struct {

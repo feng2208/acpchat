@@ -2,6 +2,7 @@ package mitm
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -210,7 +211,7 @@ func TestProxyHTTPSStreamingSSE(t *testing.T) {
 
 	client := newTestProxyClient(t, p, upstream)
 	start := time.Now()
-	resp, err := client.Get(upstream.URL + "/stream")
+	resp, err := client.Get(upstream.URL + "/v1/chat/completions")
 	if err != nil {
 		t.Fatalf("stream request failed: %v", err)
 	}
@@ -310,5 +311,182 @@ func TestLimitedBufferTruncation(t *testing.T) {
 	got, trunc := lb.result()
 	if got != "aaabb" || !trunc {
 		t.Fatalf("got=(%q, %v), want (\"aaabb\", true)", got, trunc)
+	}
+}
+
+func gzipCompress(t *testing.T, data string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write([]byte(data)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestProxyFiltersNonChatCompletionsURLs(t *testing.T) {
+	t.Parallel()
+
+	var gotModelsAE string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			gotModelsAE = r.Header.Get("Accept-Encoding")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	traceCh := make(chan Trace, 4)
+	p, err := New(func(tr Trace) { traceCh <- tr })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	client := newTestProxyClient(t, p, upstream)
+
+	// Non-matching URL must be forwarded untouched without emitting a trace.
+	req, err := http.NewRequest(http.MethodGet, upstream.URL+"/v1/models", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Accept-Encoding", "gzip, br")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("non-matching request failed: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if gotModelsAE != "gzip, br" {
+		t.Fatalf("expected Accept-Encoding preserved for non-matching URL, got %q", gotModelsAE)
+	}
+
+	// Matching URL should emit a trace right after.
+	resp2, err := client.Get(upstream.URL + "/api/v1/chat/completions?stream=false")
+	if err != nil {
+		t.Fatalf("matching request failed: %v", err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+
+	select {
+	case tr := <-traceCh:
+		if !strings.Contains(tr.URL, "/chat/completions") {
+			t.Fatalf("unexpected trace emitted for %q", tr.URL)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for /chat/completions trace")
+	}
+
+	select {
+	case extra := <-traceCh:
+		t.Fatalf("unexpected extra trace: %q", extra.URL)
+	default:
+	}
+}
+
+func TestProxyDecompressesGzipRequestBody(t *testing.T) {
+	t.Parallel()
+
+	const wantJSON = `{"model":"deepseek","messages":[{"role":"user","content":"hello gzip"}]}`
+	gzBody := gzipCompress(t, wantJSON)
+
+	var (
+		gotEncoding string
+		gotRawBody  []byte
+	)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotEncoding = r.Header.Get("Content-Encoding")
+		gotRawBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	traceCh := make(chan Trace, 1)
+	p, err := New(func(tr Trace) { traceCh <- tr })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	client := newTestProxyClient(t, p, upstream)
+	req, err := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader(gzBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("gzip request failed: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if gotEncoding != "gzip" {
+		t.Fatalf("upstream Content-Encoding = %q, want gzip", gotEncoding)
+	}
+	if !bytes.Equal(gotRawBody, gzBody) {
+		t.Fatal("upstream did not receive original gzip bytes")
+	}
+
+	select {
+	case tr := <-traceCh:
+		if tr.RequestBody != wantJSON || tr.RequestBodyTruncated {
+			t.Fatalf("trace RequestBody = (%q, trunc=%v), want (%q, false)", tr.RequestBody, tr.RequestBodyTruncated, wantJSON)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for gzip trace")
+	}
+}
+
+func TestDecodeBodyForLog(t *testing.T) {
+	t.Parallel()
+
+	gzHello := gzipCompress(t, "hello world")
+	tests := []struct {
+		name      string
+		raw       []byte
+		encoding  string
+		truncIn   bool
+		maxBytes  int
+		wantSub   string
+		wantExact string
+		wantTrunc bool
+	}{
+		{name: "plain text", raw: []byte(`{"a":1}`), encoding: "", maxBytes: 100, wantExact: `{"a":1}`},
+		{name: "gzip valid", raw: gzHello, encoding: "gzip", maxBytes: 100, wantExact: "hello world"},
+		{name: "gzip uppercase", raw: gzHello, encoding: "GZIP", maxBytes: 100, wantExact: "hello world"},
+		{name: "gzip multi encoding", raw: gzHello, encoding: "deflate, gzip", maxBytes: 100, wantExact: "hello world"},
+		{name: "gzip invalid bytes", raw: []byte("not-gzip"), encoding: "gzip", maxBytes: 100, wantSub: "gzip decompress failed"},
+		{name: "gzip truncated input", raw: gzHello[:4], encoding: "gzip", truncIn: true, maxBytes: 100, wantSub: "truncated", wantTrunc: true},
+		{name: "gzip exceeds maxBytes", raw: gzHello, encoding: "gzip", maxBytes: 5, wantExact: "hello", wantTrunc: true},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, trunc := decodeBodyForLog(tc.raw, tc.encoding, tc.truncIn, tc.maxBytes)
+			if trunc != tc.wantTrunc {
+				t.Fatalf("trunc = %v, want %v (got=%q)", trunc, tc.wantTrunc, got)
+			}
+			if tc.wantExact != "" && got != tc.wantExact {
+				t.Fatalf("got = %q, want %q", got, tc.wantExact)
+			}
+			if tc.wantSub != "" && !strings.Contains(got, tc.wantSub) {
+				t.Fatalf("got = %q, want substring %q", got, tc.wantSub)
+			}
+		})
 	}
 }

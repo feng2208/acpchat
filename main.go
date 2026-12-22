@@ -21,7 +21,7 @@ import (
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to YAML configuration file")
 	debug := flag.Bool("debug", false, "print formatted 4-part request/agent/response traces to terminal")
-	debugMITM := flag.Bool("debug-mitm", false, "start loopback MITM proxy for agent subprocesses and print redacted upstream HTTP traces")
+	debugMITM := flag.Bool("debug-mitm", false, "start loopback MITM proxy for agent subprocesses and print redacted /chat/completions HTTP traces")
 	flag.Parse()
 
 	cfg, err := config.Load(*configPath)
