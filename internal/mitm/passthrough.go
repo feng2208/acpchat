@@ -219,7 +219,7 @@ func writeSyntheticAgentStop(w http.ResponseWriter, stream bool, model string) {
 					"index": 0,
 					"message": map[string]any{
 						"role":    "assistant",
-						"content": "",
+						"content": "ok",
 					},
 					"finish_reason": "stop",
 				},
@@ -247,7 +247,7 @@ func writeSyntheticAgentStop(w http.ResponseWriter, stream bool, model string) {
 				"index": 0,
 				"delta": map[string]any{
 					"role":    "assistant",
-					"content": "",
+					"content": "ok",
 				},
 				"finish_reason": nil,
 			},

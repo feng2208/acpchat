@@ -705,7 +705,7 @@ func TestProxyPassthroughGzipStreamAndError(t *testing.T) {
 			if agentResp.StatusCode != http.StatusOK {
 				t.Fatalf("agent status = %d, want 200", agentResp.StatusCode)
 			}
-			if !strings.Contains(string(agentRespBytes), `"finish_reason":"stop"`) || !strings.Contains(string(agentRespBytes), "data: [DONE]") {
+			if !strings.Contains(string(agentRespBytes), `"content":"ok"`) || !strings.Contains(string(agentRespBytes), `"finish_reason":"stop"`) || !strings.Contains(string(agentRespBytes), "data: [DONE]") {
 				t.Fatalf("unexpected synthetic agent response: %s", string(agentRespBytes))
 			}
 
@@ -857,7 +857,7 @@ func TestProxyBlocksUnhijackedAndAuxiliaryRequests(t *testing.T) {
 	// 4. Idle request when activePT is nil: must be blocked locally.
 	p.SetPassthrough(nil)
 	code, respBody = postAgent(`{"model":"dummy","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != http.StatusOK || !strings.Contains(respBody, `"finish_reason":"stop"`) {
+	if code != http.StatusOK || !strings.Contains(respBody, `"content":"ok"`) || !strings.Contains(respBody, `"finish_reason":"stop"`) {
 		t.Fatalf("idle request unexpected response: %d %s", code, respBody)
 	}
 	if upstreamHits.Load() != 1 {

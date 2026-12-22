@@ -544,7 +544,7 @@ func (p *Proxy) handleBlockedChatRequest(w http.ResponseWriter, r *http.Request,
 			RequestBodyTruncated: reqTrunc,
 			StatusCode:           http.StatusOK,
 			Status:               statusText,
-			ResponseBody:         "[blocked locally: returned synthetic empty stop to agent]",
+			ResponseBody:         "[blocked locally: returned synthetic ok stop to agent]",
 			Duration:             time.Since(start),
 		})
 	}
