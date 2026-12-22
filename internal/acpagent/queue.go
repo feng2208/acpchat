@@ -17,7 +17,7 @@ type queuedJob struct {
 	err     error
 }
 
-// EnqueueAndRun places a request on the agent's LIFO stack and waits for execution or timeout.
+// EnqueueAndRun places a request on the agent's FIFO queue and waits for execution or timeout.
 func (w *AgentWorker) EnqueueAndRun(ctx context.Context, req RunRequest) (*RunResult, error) {
 	if w.closing.Load() {
 		return nil, ErrAgentClosed
@@ -121,15 +121,18 @@ func (w *AgentWorker) workerLoop() {
 			}
 		}
 
-		// Re-check queue under lock after cooldown: LIFO pops the most recently pushed job.
+		// Re-check queue under lock after cooldown: FIFO pops the oldest queued job.
 		w.mu.Lock()
 		if len(w.queue) == 0 {
 			w.mu.Unlock()
 			continue
 		}
-		idx := len(w.queue) - 1
-		job := w.queue[idx]
-		w.queue = w.queue[:idx]
+		job := w.queue[0]
+		w.queue[0] = nil
+		w.queue = w.queue[1:]
+		if len(w.queue) == 0 {
+			w.queue = w.queue[:0]
+		}
 		job.started = true
 		close(job.startedCh)
 		w.mu.Unlock()

@@ -98,6 +98,7 @@ func (w *AgentWorker) spawnAndInit(ctx context.Context) error {
 	w.conn = conn
 	w.caps = initResp.AgentCapabilities
 	w.liveSessions = make(map[string]*liveSessionState)
+	w.passthroughSessionID = ""
 	w.deadCh = deadCh
 	close(w.restartedCh)
 	w.restartedCh = make(chan struct{})
@@ -152,6 +153,7 @@ func (w *AgentWorker) monitorLoop() {
 		w.stdin = nil
 		w.deadCh = nil
 		w.liveSessions = make(map[string]*liveSessionState)
+		w.passthroughSessionID = ""
 		w.procMu.Unlock()
 
 		backoff := time.Second

@@ -15,6 +15,7 @@ agents:
     # queue_size: 5
     # queue_timeout: "3m"
     # permission_policy: "allow" # "allow" (default) or "reject"
+    # chat_mode: "true" # "true" (default, /v1/chat/completions) or "false" (/v2/chat/completions passthrough)
     models:
       - name: "deepseek-4.1-flash"
         options:

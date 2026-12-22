@@ -41,6 +41,7 @@ type AgentConfig struct {
 	QueueSize        *int          `yaml:"queue_size,omitempty"`
 	QueueTimeout     *Duration     `yaml:"queue_timeout,omitempty"`
 	PermissionPolicy string        `yaml:"permission_policy,omitempty"`
+	ChatMode         FlexBool      `yaml:"chat_mode,omitempty"`
 	Models           []ModelConfig `yaml:"models"`
 }
 
@@ -224,6 +225,52 @@ func (a *AgentConfig) EffectiveQueueSize(global int) int {
 	return global
 }
 
+// FlexBool accepts YAML booleans (true/false) as well as quoted strings ("true"/"false").
+type FlexBool struct {
+	Val bool
+	Set bool
+}
+
+// UnmarshalYAML parses bool or string boolean values.
+func (b *FlexBool) UnmarshalYAML(value *yaml.Node) error {
+	if value.Tag == "!!bool" {
+		var v bool
+		if err := value.Decode(&v); err != nil {
+			return err
+		}
+		b.Val = v
+		b.Set = true
+		return nil
+	}
+	var raw string
+	if err := value.Decode(&raw); err != nil {
+		return fmt.Errorf("invalid boolean value: %w", err)
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	switch trimmed {
+	case "":
+		return nil
+	case "true":
+		b.Val = true
+		b.Set = true
+		return nil
+	case "false":
+		b.Val = false
+		b.Set = true
+		return nil
+	default:
+		return fmt.Errorf("invalid chat_mode %q (expected true or false)", raw)
+	}
+}
+
+// ChatModeEnabled reports whether this agent serves conversational /v1/chat/completions (defaults to true).
+func (a *AgentConfig) ChatModeEnabled() bool {
+	if !a.ChatMode.Set {
+		return true
+	}
+	return a.ChatMode.Val
+}
+
 // EffectiveQueueTimeout returns the queue wait timeout for this agent.
 func (a *AgentConfig) EffectiveQueueTimeout(global time.Duration) time.Duration {
 	if a.QueueTimeout != nil && a.QueueTimeout.Set {
@@ -273,6 +320,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 
 	seenAgents := make(map[string]struct{}, len(c.Agents))
 	seenModels := make(map[string]struct{})
+	seenPassthroughModels := make(map[string]struct{})
 	for i := range c.Agents {
 		ag := &c.Agents[i]
 		ag.Name = strings.TrimSpace(ag.Name)
@@ -333,6 +381,12 @@ func (c *Config) applyDefaultsAndValidate() error {
 				return fmt.Errorf("duplicate model identifier %q", fullID)
 			}
 			seenModels[fullID] = struct{}{}
+			if !ag.ChatModeEnabled() {
+				if _, dup := seenPassthroughModels[m.Name]; dup {
+					return fmt.Errorf("duplicate passthrough model name %q across chat_mode=false agents", m.Name)
+				}
+				seenPassthroughModels[m.Name] = struct{}{}
+			}
 		}
 	}
 	return nil
@@ -356,12 +410,32 @@ func (c *Config) ResolveModel(modelID string) (*AgentConfig, *ModelConfig, bool)
 	return nil, nil, false
 }
 
-// ModelIDs returns all "<agent>/<model>" identifiers in configuration order.
+// ResolvePassthroughModel looks up a chat_mode=false agent and model by exact models[].name.
+func (c *Config) ResolvePassthroughModel(modelName string) (*AgentConfig, *ModelConfig, bool) {
+	for i := range c.Agents {
+		ag := &c.Agents[i]
+		if ag.ChatModeEnabled() {
+			continue
+		}
+		for j := range ag.Models {
+			if ag.Models[j].Name == modelName {
+				return ag, &ag.Models[j], true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+// ModelIDs returns configured model identifiers ("<agent>/<model>" for chat_mode=true, "<model>" for chat_mode=false).
 func (c *Config) ModelIDs() []string {
 	var ids []string
 	for _, ag := range c.Agents {
 		for _, m := range ag.Models {
-			ids = append(ids, ag.Name+"/"+m.Name)
+			if ag.ChatModeEnabled() {
+				ids = append(ids, ag.Name+"/"+m.Name)
+			} else {
+				ids = append(ids, m.Name)
+			}
 		}
 	}
 	return ids

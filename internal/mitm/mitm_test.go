@@ -573,3 +573,151 @@ func TestProxyDecompressesGzipResponseBody(t *testing.T) {
 		t.Fatal("timed out waiting for gzip response trace")
 	}
 }
+
+func TestProxyPassthroughGzipStreamAndError(t *testing.T) {
+	t.Parallel()
+
+	clientBody := []byte(`{"model":"real-upstream-model","messages":[{"role":"user","content":"client-msg"}],"stream":true}`)
+	agentBody := gzipCompress(t, `{"model":"agent-dummy","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+
+	tests := []struct {
+		name           string
+		upstreamStatus int
+		upstreamSSE    string
+		upstreamGzip   bool
+	}{
+		{
+			name:           "stream gzip ok",
+			upstreamStatus: http.StatusOK,
+			upstreamSSE:    "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+			upstreamGzip:   true,
+		},
+		{
+			name:           "upstream 500 error still completes agent cleanly",
+			upstreamStatus: http.StatusInternalServerError,
+			upstreamSSE:    `{"error":{"message":"upstream boom"}}`,
+			upstreamGzip:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			wantRespBytes := []byte(tc.upstreamSSE)
+			if tc.upstreamGzip {
+				wantRespBytes = gzipCompress(t, tc.upstreamSSE)
+			}
+
+			var (
+				gotUpMethod   string
+				gotUpAuth     string
+				gotUpEncoding string
+				gotUpBody     []byte
+				gotUpAccept   string
+			)
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotUpMethod = r.Method
+				gotUpAuth = r.Header.Get("Authorization")
+				gotUpEncoding = r.Header.Get("Content-Encoding")
+				gotUpAccept = r.Header.Get("Accept-Encoding")
+				raw, _ := io.ReadAll(r.Body)
+				if gotUpEncoding == "gzip" {
+					gr, err := gzip.NewReader(bytes.NewReader(raw))
+					if err != nil {
+						t.Errorf("upstream gzip reader: %v", err)
+						return
+					}
+					decoded, err := io.ReadAll(gr)
+					_ = gr.Close()
+					if err != nil {
+						t.Errorf("upstream gzip read: %v", err)
+						return
+					}
+					gotUpBody = decoded
+				} else {
+					gotUpBody = raw
+				}
+				if tc.upstreamGzip {
+					w.Header().Set("Content-Encoding", "gzip")
+					w.Header().Set("Content-Type", "text/event-stream")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				w.WriteHeader(tc.upstreamStatus)
+				_, _ = w.Write(wantRespBytes)
+			}))
+			defer upstream.Close()
+
+			traceCh := make(chan Trace, 1)
+			p, err := New(func(tr Trace) { traceCh <- tr })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			clientRec := httptest.NewRecorder()
+			pt := NewPassthrough(t.Context(), clientBody, clientRec)
+			p.SetPassthrough(pt)
+			defer p.SetPassthrough(nil)
+
+			agentClient := newTestProxyClient(t, p, upstream)
+			req, err := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader(agentBody))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Encoding", "gzip")
+			req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+			req.Header.Set("Authorization", "Bearer agent-token")
+
+			agentResp, err := agentClient.Do(req)
+			if err != nil {
+				t.Fatalf("agent proxy request failed: %v", err)
+			}
+			agentRespBytes, _ := io.ReadAll(agentResp.Body)
+			agentResp.Body.Close()
+
+			if !pt.Handled() || pt.Err() != nil {
+				t.Fatalf("expected handled=true err=nil, got handled=%v err=%v", pt.Handled(), pt.Err())
+			}
+			if gotUpMethod != http.MethodPost || gotUpAuth != "Bearer agent-token" || gotUpEncoding != "gzip" || gotUpAccept != "gzip, deflate, br" {
+				t.Fatalf("unexpected upstream headers: method=%s auth=%s ce=%s ae=%s", gotUpMethod, gotUpAuth, gotUpEncoding, gotUpAccept)
+			}
+			if !bytes.Equal(gotUpBody, clientBody) {
+				t.Fatalf("upstream received body %q, want %q", gotUpBody, clientBody)
+			}
+
+			if clientRec.Code != tc.upstreamStatus {
+				t.Fatalf("client status = %d, want %d", clientRec.Code, tc.upstreamStatus)
+			}
+			if tc.upstreamGzip && clientRec.Header().Get("Content-Encoding") != "gzip" {
+				t.Fatalf("expected client Content-Encoding=gzip, got %q", clientRec.Header().Get("Content-Encoding"))
+			}
+			if !bytes.Equal(clientRec.Body.Bytes(), wantRespBytes) {
+				t.Fatalf("client body mismatch: got %q want %q", clientRec.Body.Bytes(), wantRespBytes)
+			}
+
+			// Agent must always receive minimal legal 200 SSE stop + [DONE].
+			if agentResp.StatusCode != http.StatusOK {
+				t.Fatalf("agent status = %d, want 200", agentResp.StatusCode)
+			}
+			if !strings.Contains(string(agentRespBytes), `"finish_reason":"stop"`) || !strings.Contains(string(agentRespBytes), "data: [DONE]") {
+				t.Fatalf("unexpected synthetic agent response: %s", string(agentRespBytes))
+			}
+
+			select {
+			case tr := <-traceCh:
+				if tr.RequestBody != string(clientBody) {
+					t.Fatalf("trace RequestBody = %q, want %q", tr.RequestBody, string(clientBody))
+				}
+				if tr.StatusCode != tc.upstreamStatus {
+					t.Fatalf("trace StatusCode = %d, want %d", tr.StatusCode, tc.upstreamStatus)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for passthrough trace")
+			}
+		})
+	}
+}

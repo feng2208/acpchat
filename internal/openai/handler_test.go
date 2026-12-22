@@ -720,3 +720,128 @@ func TestAssistantMessageChainValidationAndProviderSwitch(t *testing.T) {
 		t.Fatalf("expected 400 for stale previous assistant message ID, got %d", resp.StatusCode)
 	}
 }
+
+func TestPassthroughV2RoutingAndIsolation(t *testing.T) {
+	t.Setenv("GO_WANT_HELPER_AGENT", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := t.TempDir()
+	cfg := &config.Config{
+		Listen:       "127.0.0.1:0",
+		DataDir:      dataDir,
+		APIKeys:      []string{"sk-secret"},
+		QueueSize:    5,
+		QueueTimeout: config.Duration{Duration: 3 * time.Minute, Set: true},
+		Agents: []config.AgentConfig{
+			{
+				Name:             "chat_ag",
+				Command:          exe,
+				Args:             []string{"-test.run=^$"},
+				Cwd:              t.TempDir(),
+				RequestDelay:     config.DelayRange{Min: 0, Max: 0, Set: true},
+				PermissionPolicy: "allow",
+				Models:           []config.ModelConfig{{Name: "conv-model"}},
+			},
+			{
+				Name:             "pt_ag",
+				Command:          exe,
+				Args:             []string{"-test.run=^$"},
+				Cwd:              t.TempDir(),
+				RequestDelay:     config.DelayRange{Min: 0, Max: 0, Set: true},
+				PermissionPolicy: "allow",
+				ChatMode:         config.FlexBool{Val: false, Set: true},
+				Models:           []config.ModelConfig{{Name: "real-pt-model"}},
+			},
+		},
+	}
+
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbg := debuglog.NewWithWriter(false, &bytes.Buffer{})
+	mgr, err := acpagent.NewManager(context.Background(), cfg, st, dbg)
+	if err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	srv := NewServer(cfg, st, mgr, dbg)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		ts.Close()
+		_ = mgr.Close()
+		_ = st.Close()
+	})
+
+	// 1. /v1/models omits chat_mode=false agents.
+	resp := doJSONReqWithHeaders(t, http.MethodGet, ts.URL+"/v1/models", "sk-secret", nil, nil)
+	var modelsResp ModelsResponse
+	if err := json.NewDecoder(resp.Body).Decode(&modelsResp); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(modelsResp.Data) != 1 || modelsResp.Data[0].ID != "chat_ag/conv-model" {
+		t.Fatalf("expected only chat_ag/conv-model in /v1/models, got %+v", modelsResp.Data)
+	}
+
+	// 2. /v1/chat/completions rejects chat_mode=false model with 400.
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v1/chat/completions", "sk-secret", map[string]string{
+		headerConversationID:     "conv-1",
+		headerAssistantMessageID: "msg-1",
+	}, map[string]any{
+		"model":    "pt_ag/real-pt-model",
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(bodyBytes), "/v2/chat/completions") {
+		t.Fatalf("expected 400 directing to /v2/chat/completions, got %d: %s", resp.StatusCode, bodyBytes)
+	}
+
+	// 3. /v2/chat/completions rejects chat_mode=true model (both prefixed and bare name) with 400.
+	for _, model := range []string{"chat_ag/conv-model", "conv-model"} {
+		resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v2/chat/completions", "sk-secret", nil, map[string]any{
+			"model":    model,
+			"messages": []map[string]any{{"role": "user", "content": "hi"}},
+		})
+		bodyBytes, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(bodyBytes), "/v1/chat/completions") {
+			t.Fatalf("model=%s: expected 400 directing to /v1/chat/completions, got %d: %s", model, resp.StatusCode, bodyBytes)
+		}
+	}
+
+	// 4. /v2/chat/completions rejects unknown model with 404.
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v2/chat/completions", "sk-secret", nil, map[string]any{
+		"model":    "nonexistent",
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown model on /v2, got %d", resp.StatusCode)
+	}
+
+	// 5. /v2/chat/completions enforces api_keys auth.
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v2/chat/completions", "wrong-key", nil, map[string]any{
+		"model": "real-pt-model",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /v2 with invalid key, got %d", resp.StatusCode)
+	}
+
+	// 6. /v2/chat/completions routes by exact models[].name without requiring X-Conversation-Id headers.
+	resp = doJSONReqWithHeaders(t, http.MethodPost, ts.URL+"/v2/chat/completions", "sk-secret", nil, map[string]any{
+		"model":    "real-pt-model",
+		"messages": []map[string]any{{"role": "user", "content": "hello"}},
+	})
+	bodyBytes, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(bodyBytes), "passthrough_not_intercepted") {
+		t.Fatalf("expected 502 passthrough_not_intercepted from fake helper agent, got %d: %s", resp.StatusCode, bodyBytes)
+	}
+}

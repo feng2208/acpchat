@@ -22,16 +22,17 @@ import (
 )
 
 var (
-	ErrQueueFull               = errors.New("agent request queue is full")
-	ErrQueueTimeout            = errors.New("timed out waiting in agent request queue")
-	ErrAgentClosed             = errors.New("agent worker is shutting down")
-	ErrAgentDisconnected       = errors.New("agent process is not connected")
-	ErrMultiTurnNoSess         = errors.New("不能在对话中途切换到该模型，请选择其他模型。")
-	ErrAgentMismatch           = errors.New("conversation belongs to a different agent")
-	ErrRestoreFailed           = errors.New("failed to restore persisted agent session")
-	ErrPrevAssistantMissing    = errors.New("missing required header X-Previous-Assistant-Message-Id")
-	ErrPrevAssistantUnexpected = errors.New("unexpected X-Previous-Assistant-Message-Id")
-	ErrPrevAssistantMismatch   = errors.New("不能在对话中途切换到该模型，请选择其他模型。")
+	ErrQueueFull                 = errors.New("agent request queue is full")
+	ErrQueueTimeout              = errors.New("timed out waiting in agent request queue")
+	ErrAgentClosed               = errors.New("agent worker is shutting down")
+	ErrAgentDisconnected         = errors.New("agent process is not connected")
+	ErrMultiTurnNoSess           = errors.New("不能在对话中途切换到该模型，请选择其他模型。")
+	ErrAgentMismatch             = errors.New("conversation belongs to a different agent")
+	ErrRestoreFailed             = errors.New("failed to restore persisted agent session")
+	ErrPrevAssistantMissing      = errors.New("missing required header X-Previous-Assistant-Message-Id")
+	ErrPrevAssistantUnexpected   = errors.New("unexpected X-Previous-Assistant-Message-Id")
+	ErrPrevAssistantMismatch     = errors.New("不能在对话中途切换到该模型，请选择其他模型。")
+	ErrPassthroughNotIntercepted = errors.New("agent completed without issuing a /chat/completions request")
 )
 
 // ChunkType classifies streamed text pieces produced by an ACP agent turn.
@@ -62,6 +63,9 @@ type RunRequest struct {
 	OnStart func()
 	// OnChunk receives incremental agent message and thought text chunks.
 	OnChunk func(StreamChunk)
+
+	// Passthrough, when non-nil, executes a /v2/chat/completions MITM passthrough turn.
+	Passthrough *mitm.Passthrough
 }
 
 // RunResult captures the final outcome and debug metadata for one execution.
@@ -79,7 +83,7 @@ type RunResult struct {
 	Usage            *acp.Usage
 }
 
-// AgentWorker manages one ACP subprocess, its LIFO request queue, cooldown delay, and session lifecycle.
+// AgentWorker manages one ACP subprocess, its FIFO request queue, cooldown delay, and session lifecycle.
 type AgentWorker struct {
 	cfg          config.AgentConfig
 	store        *store.Store
@@ -93,16 +97,17 @@ type AgentWorker struct {
 	nextAllowedAt time.Time
 	rng           *rand.Rand
 
-	procMu       sync.Mutex
-	cmd          *exec.Cmd
-	stdin        io.WriteCloser
-	conn         *acp.ClientSideConnection
-	client       *acpClient
-	caps         acp.AgentCapabilities
-	liveSessions map[string]*liveSessionState // sessionID -> cached live session state
-	deadCh       chan struct{}
-	restartedCh  chan struct{}
-	mitm         *mitm.Proxy
+	procMu               sync.Mutex
+	cmd                  *exec.Cmd
+	stdin                io.WriteCloser
+	conn                 *acp.ClientSideConnection
+	client               *acpClient
+	caps                 acp.AgentCapabilities
+	liveSessions         map[string]*liveSessionState // sessionID -> cached live session state
+	passthroughSessionID string
+	deadCh               chan struct{}
+	restartedCh          chan struct{}
+	mitm                 *mitm.Proxy
 
 	activeConvID atomic.Pointer[string]
 	closing      atomic.Bool
@@ -143,17 +148,25 @@ func NewAgentWorker(cfg config.AgentConfig, st *store.Store, globalQueueSize int
 	return w
 }
 
-// Start spawns the agent process, completes ACP Initialize, and starts the LIFO worker and monitor loops.
+// Start spawns the agent process, completes ACP Initialize, and starts the FIFO worker and monitor loops.
 func (w *AgentWorker) Start(ctx context.Context) error {
-	if w.debug.MITMEnabled() {
-		proxy, err := mitm.New(w.emitMITMTrace)
+	if w.debug.MITMEnabled() || !w.cfg.ChatModeEnabled() {
+		var onTrace func(mitm.Trace)
+		if w.debug.MITMEnabled() {
+			onTrace = w.emitMITMTrace
+		}
+		proxy, err := mitm.New(onTrace)
 		if err != nil {
 			return fmt.Errorf("start mitm proxy for agent %q: %w", w.cfg.Name, err)
 		}
 		w.procMu.Lock()
 		w.mitm = proxy
 		w.procMu.Unlock()
-		log.Printf("[agent:%s] mitm debug proxy enabled at %s (ca=%s)", w.cfg.Name, proxy.URL(), proxy.CACertPath())
+		if w.debug.MITMEnabled() {
+			log.Printf("[agent:%s] mitm debug proxy enabled at %s (ca=%s)", w.cfg.Name, proxy.URL(), proxy.CACertPath())
+		} else {
+			log.Printf("[agent:%s] mitm passthrough proxy enabled at %s (ca=%s)", w.cfg.Name, proxy.URL(), proxy.CACertPath())
+		}
 	}
 	if err := w.spawnAndInit(ctx); err != nil {
 		w.closeMITM()
@@ -297,6 +310,9 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
+	if req.Passthrough != nil {
+		return w.executePassthroughJob(ctx, req.Passthrough)
+	}
 	convID := req.ConversationID
 	w.activeConvID.Store(&convID)
 	defer w.activeConvID.Store(nil)
@@ -315,6 +331,71 @@ func (w *AgentWorker) executeJob(ctx context.Context, req RunRequest) (*RunResul
 		return res, true, err
 	}
 	return res, true, nil
+}
+
+func (w *AgentWorker) executePassthroughJob(ctx context.Context, pt *mitm.Passthrough) (*RunResult, bool, error) {
+	conn, _, err := w.waitForConnection(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %v", ErrAgentDisconnected, err)
+	}
+
+	w.procMu.Lock()
+	proxy := w.mitm
+	w.procMu.Unlock()
+	if proxy == nil {
+		return nil, false, fmt.Errorf("mitm proxy is not running for agent %q", w.cfg.Name)
+	}
+
+	proxy.SetPassthrough(pt)
+	defer proxy.SetPassthrough(nil)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		w.procMu.Lock()
+		sessionID := w.passthroughSessionID
+		w.procMu.Unlock()
+
+		reused := sessionID != ""
+		action := "reuse_passthrough_session"
+		if !reused {
+			newResp, newErr := conn.NewSession(ctx, acp.NewSessionRequest{
+				Cwd:        w.cfg.Cwd,
+				McpServers: []acp.McpServer{},
+			})
+			if newErr != nil {
+				return nil, true, fmt.Errorf("acp session/new: %w", newErr)
+			}
+			sessionID = string(newResp.SessionId)
+			action = "new_passthrough_session"
+			w.procMu.Lock()
+			w.passthroughSessionID = sessionID
+			w.procMu.Unlock()
+		}
+
+		_, promptErr := conn.Prompt(ctx, acp.PromptRequest{
+			SessionId: acp.SessionId(sessionID),
+			Prompt:    []acp.ContentBlock{acp.TextBlock("hi")},
+		})
+		if pt.Handled() {
+			return &RunResult{SessionID: sessionID, SessionAction: action}, true, pt.Err()
+		}
+		if reused && attempt == 0 && ctx.Err() == nil {
+			w.procMu.Lock()
+			if w.passthroughSessionID == sessionID {
+				w.passthroughSessionID = ""
+			}
+			w.procMu.Unlock()
+			conn, _, err = w.waitForConnection(ctx)
+			if err != nil {
+				return nil, true, fmt.Errorf("%w: %v", ErrAgentDisconnected, err)
+			}
+			continue
+		}
+		if promptErr != nil {
+			return nil, true, fmt.Errorf("acp session/prompt: %w", promptErr)
+		}
+		return nil, true, ErrPassthroughNotIntercepted
+	}
+	return nil, true, ErrPassthroughNotIntercepted
 }
 
 func (w *AgentWorker) prepareSession(

@@ -57,6 +57,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/v1/models", s.withAuth(s.handleModels))
 	mux.HandleFunc("/v1/chat/completions", s.withAuth(s.handleChatCompletions))
+	mux.HandleFunc("/v2/chat/completions", s.withAuth(s.handlePassthroughChatCompletions))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -115,6 +116,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	entries := make([]ModelEntry, 0)
 	for _, ag := range s.cfg.Agents {
+		if !ag.ChatModeEnabled() {
+			continue
+		}
 		for _, m := range ag.Models {
 			entries = append(entries, ModelEntry{
 				ID:      ag.Name + "/" + m.Name,
@@ -203,6 +207,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	agCfg, modelCfg, ok := s.cfg.ResolveModel(req.Model)
 	if !ok {
 		respondErr(http.StatusNotFound, fmt.Sprintf("model %q not found", req.Model), "invalid_request_error", "model_not_found", nil)
+		return
+	}
+	if !agCfg.ChatModeEnabled() {
+		respondErr(http.StatusBadRequest, fmt.Sprintf("model %q has chat_mode=false; use /v2/chat/completions", req.Model), "invalid_request_error", "chat_mode_disabled", nil)
 		return
 	}
 
@@ -537,6 +545,8 @@ func classifyAgentError(err error) (status int, errType string, errCode string) 
 		return http.StatusBadRequest, "invalid_request_error", "previous_assistant_message_mismatch"
 	case errors.Is(err, acpagent.ErrRestoreFailed):
 		return http.StatusBadGateway, "server_error", "session_restore_failed"
+	case errors.Is(err, acpagent.ErrPassthroughNotIntercepted):
+		return http.StatusBadGateway, "server_error", "passthrough_not_intercepted"
 	case errors.Is(err, acpagent.ErrAgentClosed), errors.Is(err, acpagent.ErrAgentDisconnected):
 		return http.StatusServiceUnavailable, "server_error", "agent_unavailable"
 	case errors.Is(err, context.Canceled):

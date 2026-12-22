@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,6 +56,9 @@ type Proxy struct {
 	dialer          *net.Dialer
 	onTrace         func(Trace)
 	maxCaptureBytes int
+
+	ptMu     sync.RWMutex
+	activePT *Passthrough
 
 	closing atomic.Bool
 	once    sync.Once
@@ -158,6 +162,20 @@ func (p *Proxy) Env(base []string) []string {
 		{"DENO_CERT", caPath},
 	}
 	return mergeEnv(base, overrides)
+}
+
+// SetPassthrough installs or clears the active one-shot /v2/chat/completions passthrough descriptor.
+func (p *Proxy) SetPassthrough(pt *Passthrough) {
+	p.ptMu.Lock()
+	p.activePT = pt
+	p.ptMu.Unlock()
+}
+
+func (p *Proxy) getPassthrough() *Passthrough {
+	p.ptMu.RLock()
+	pt := p.activePT
+	p.ptMu.RUnlock()
+	return pt
 }
 
 // Close shuts down the proxy listeners, idle connections, and removes the temporary CA certificate file.
@@ -356,7 +374,14 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 	}
 
 	fullURL := outURL.String()
-	shouldTrace := shouldTraceURL(fullURL)
+	isChatURL := shouldTraceURL(fullURL)
+	if isChatURL && r.Method == http.MethodPost {
+		if pt := p.getPassthrough(); pt != nil && pt.TryClaim() {
+			p.handlePassthrough(w, r, pt, fullURL, start)
+			return
+		}
+	}
+	shouldTrace := isChatURL && p.onTrace != nil
 
 	var trace Trace
 	if shouldTrace {
@@ -464,6 +489,164 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 		trace.Duration = time.Since(start)
 		p.emit(trace)
 	}
+}
+
+func (p *Proxy) handlePassthrough(w http.ResponseWriter, r *http.Request, pt *Passthrough, fullURL string, start time.Time) {
+	shouldTrace := p.onTrace != nil
+
+	var origReqBody []byte
+	if r.Body != nil && r.Body != http.NoBody {
+		origReqBody, _ = io.ReadAll(io.LimitReader(r.Body, int64(p.maxCaptureBytes)))
+		_, _ = io.Copy(io.Discard, r.Body)
+	}
+	agentWantsStream, agentModel := inspectAgentRequest(origReqBody, r.Header.Get("Content-Encoding"), p.maxCaptureBytes)
+
+	outHeader := cloneAndStripHopByHop(r.Header)
+	origEncoding := r.Header.Get("Content-Encoding")
+	sendBody := pt.ClientBody
+	if isSingleGzipEncoding(origEncoding) {
+		compressed, err := compressGzip(pt.ClientBody)
+		if err != nil {
+			err = fmt.Errorf("compress passthrough request body: %w", err)
+			pt.setError(err)
+			if shouldTrace {
+				p.emit(Trace{
+					Timestamp:      start,
+					Method:         r.Method,
+					URL:            fullURL,
+					RequestHeaders: RedactHeaders(outHeader),
+					RequestBody:    string(pt.ClientBody),
+					Duration:       time.Since(start),
+					Error:          err.Error(),
+				})
+			}
+			writeSyntheticAgentStop(w, agentWantsStream, agentModel)
+			return
+		}
+		sendBody = compressed
+	} else if strings.TrimSpace(outHeader.Get("Content-Encoding")) != "" {
+		outHeader.Del("Content-Encoding")
+	}
+	outHeader.Set("Content-Length", strconv.Itoa(len(sendBody)))
+	outHeader.Del("Transfer-Encoding")
+
+	var trace Trace
+	if shouldTrace {
+		reqBodyLog := string(pt.ClientBody)
+		reqTrunc := false
+		if len(reqBodyLog) > p.maxCaptureBytes {
+			reqBodyLog = reqBodyLog[:p.maxCaptureBytes]
+			reqTrunc = true
+		}
+		trace = Trace{
+			Timestamp:            start,
+			Method:               r.Method,
+			URL:                  fullURL,
+			RequestHeaders:       RedactHeaders(outHeader),
+			RequestBody:          reqBodyLog,
+			RequestBodyTruncated: reqTrunc,
+		}
+	}
+
+	reqCtx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	if pt.ClientCtx != nil {
+		stop := context.AfterFunc(pt.ClientCtx, cancel)
+		defer stop()
+	}
+
+	outReq, err := http.NewRequestWithContext(reqCtx, r.Method, fullURL, bytes.NewReader(sendBody))
+	if err != nil {
+		err = fmt.Errorf("build passthrough upstream request: %w", err)
+		pt.setError(err)
+		if shouldTrace {
+			trace.Duration = time.Since(start)
+			trace.Error = err.Error()
+			p.emit(trace)
+		}
+		writeSyntheticAgentStop(w, agentWantsStream, agentModel)
+		return
+	}
+	outReq.Header = outHeader
+	outReq.Host = r.Host
+	outReq.ContentLength = int64(len(sendBody))
+	outReq.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(sendBody)), nil
+	}
+
+	resp, err := p.transport.RoundTrip(outReq)
+	if err != nil {
+		err = fmt.Errorf("upstream roundtrip: %w", err)
+		pt.setError(err)
+		if shouldTrace {
+			trace.Duration = time.Since(start)
+			trace.Error = err.Error()
+			p.emit(trace)
+		}
+		writeSyntheticAgentStop(w, agentWantsStream, agentModel)
+		return
+	}
+	defer resp.Body.Close()
+
+	if shouldTrace {
+		trace.StatusCode = resp.StatusCode
+		trace.Status = resp.Status
+		trace.ResponseHeaders = RedactHeaders(resp.Header)
+	}
+
+	copyResponseHeaders(pt.ClientWriter.Header(), resp.Header)
+	pt.markWroteHeader()
+	pt.ClientWriter.WriteHeader(resp.StatusCode)
+
+	flusher, _ := pt.ClientWriter.(http.Flusher)
+	var respBuf *limitedBuffer
+	if shouldTrace {
+		respBuf = newLimitedBuffer(p.maxCaptureBytes)
+	}
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			if respBuf != nil {
+				_, _ = respBuf.Write(buf[:n])
+			}
+			if _, writeErr := pt.ClientWriter.Write(buf[:n]); writeErr != nil {
+				err := fmt.Errorf("write passthrough response to client: %w", writeErr)
+				pt.setError(err)
+				if shouldTrace {
+					trace.Error = err.Error()
+				}
+				break
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				err := fmt.Errorf("read passthrough upstream response: %w", readErr)
+				pt.setError(err)
+				if shouldTrace {
+					trace.Error = err.Error()
+				}
+			}
+			break
+		}
+	}
+
+	if shouldTrace {
+		rawResp, respTrunc := respBuf.bytes()
+		trace.ResponseBody, trace.ResponseBodyTruncated = decodeBodyForLog(
+			rawResp,
+			resp.Header.Get("Content-Encoding"),
+			respTrunc,
+			p.maxCaptureBytes,
+		)
+		trace.Duration = time.Since(start)
+		p.emit(trace)
+	}
+
+	writeSyntheticAgentStop(w, agentWantsStream, agentModel)
 }
 
 func (p *Proxy) emit(t Trace) {

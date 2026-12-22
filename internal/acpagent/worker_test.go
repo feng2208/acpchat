@@ -18,6 +18,7 @@ import (
 
 	"acpchat/internal/config"
 	"acpchat/internal/debuglog"
+	"acpchat/internal/mitm"
 	"acpchat/internal/store"
 )
 
@@ -435,7 +436,7 @@ func newTestWorkerWithDebug(t *testing.T, mode string, promptDelayMs int, queueS
 	return w, st
 }
 
-func TestWorkerLIFOAndQueueLimitAndDelay(t *testing.T) {
+func TestWorkerFIFOAndQueueLimitAndDelay(t *testing.T) {
 	w, _ := newTestWorker(t, "resume", 120, 2, 3*time.Second, config.DelayRange{Min: 80 * time.Millisecond, Max: 80 * time.Millisecond, Set: true})
 
 	var orderMu sync.Mutex
@@ -464,7 +465,7 @@ func TestWorkerLIFOAndQueueLimitAndDelay(t *testing.T) {
 	startReq("c0", "first")
 	time.Sleep(30 * time.Millisecond)
 
-	// 2 queued requests (fills queue_size=2): second, then third (LIFO -> third runs before second!)
+	// 2 queued requests (fills queue_size=2): second, then third (FIFO -> second runs before third!)
 	startReq("c1", "second")
 	time.Sleep(15 * time.Millisecond)
 	startReq("c2", "third")
@@ -490,9 +491,9 @@ func TestWorkerLIFOAndQueueLimitAndDelay(t *testing.T) {
 		t.Fatalf("expected 3 results, got %d", len(order))
 	}
 	if !strings.HasPrefix(order[0], "first->") ||
-		!strings.HasPrefix(order[1], "third->") ||
-		!strings.HasPrefix(order[2], "second->") {
-		t.Fatalf("expected LIFO order [first, third, second], got %v", order)
+		!strings.HasPrefix(order[1], "second->") ||
+		!strings.HasPrefix(order[2], "third->") {
+		t.Fatalf("expected FIFO order [first, second, third], got %v", order)
 	}
 }
 
@@ -1399,5 +1400,74 @@ func TestWorkerMITMLifecycle(t *testing.T) {
 	}
 	if _, err := os.Stat(caPath); !os.IsNotExist(err) {
 		t.Fatalf("expected CA cert removed on Close, got err=%v", err)
+	}
+}
+
+func TestWorkerPassthroughAutoMITMAndSessionReuse(t *testing.T) {
+	t.Setenv("GO_WANT_HELPER_AGENT", "1")
+	t.Setenv("HELPER_AGENT_MODE", "resume")
+	t.Setenv("HELPER_PROMPT_DELAY_MS", "0")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// debug-mitm is intentionally false; chat_mode=false must auto-start the MITM proxy.
+	dbg := debuglog.NewWithWriter(false, &bytes.Buffer{})
+	agCfg := config.AgentConfig{
+		Name:             "ptagent",
+		Command:          exe,
+		Args:             []string{"-test.run=^$"},
+		Cwd:              t.TempDir(),
+		RequestDelay:     config.DelayRange{Min: 0, Max: 0, Set: true},
+		PermissionPolicy: "allow",
+		ChatMode:         config.FlexBool{Val: false, Set: true},
+		Models:           []config.ModelConfig{{Name: "real-model"}},
+	}
+
+	w := NewAgentWorker(agCfg, st, 2, 2*time.Second, dbg)
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer w.Close()
+
+	w.procMu.Lock()
+	proxy := w.mitm
+	w.procMu.Unlock()
+	if proxy == nil {
+		t.Fatal("expected MITM proxy auto-started when chat_mode=false")
+	}
+
+	// Verify helper agent does not hit /chat/completions -> ErrPassthroughNotIntercepted,
+	// AND verify passthroughSessionID is created once and reused across calls without SQLite storage.
+	pt1 := mitm.NewPassthrough(context.Background(), []byte(`{"model":"real-model"}`), nil)
+	_, err1 := w.EnqueueAndRun(context.Background(), RunRequest{Model: agCfg.Models[0], Passthrough: pt1})
+	if !errors.Is(err1, ErrPassthroughNotIntercepted) {
+		t.Fatalf("expected ErrPassthroughNotIntercepted on first call, got %v", err1)
+	}
+	w.procMu.Lock()
+	sess1 := w.passthroughSessionID
+	w.procMu.Unlock()
+	if sess1 == "" {
+		t.Fatal("expected passthroughSessionID cached after first call")
+	}
+
+	pt2 := mitm.NewPassthrough(context.Background(), []byte(`{"model":"real-model"}`), nil)
+	_, err2 := w.EnqueueAndRun(context.Background(), RunRequest{Model: agCfg.Models[0], Passthrough: pt2})
+	if !errors.Is(err2, ErrPassthroughNotIntercepted) {
+		t.Fatalf("expected ErrPassthroughNotIntercepted on second call, got %v", err2)
+	}
+	// On the second call, retry cleared sess1 and created a fresh session once since pt2 was not handled.
+	w.procMu.Lock()
+	sess2 := w.passthroughSessionID
+	w.procMu.Unlock()
+	if sess2 == "" || sess2 == sess1 {
+		t.Fatalf("expected stale session retry to replace %q with a new session, got %q", sess1, sess2)
 	}
 }
