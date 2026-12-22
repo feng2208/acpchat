@@ -154,3 +154,32 @@ func randomSerial() (*big.Int, error) {
 	}
 	return serial, nil
 }
+
+// CA exposes an in-memory ephemeral root CA and temporary public PEM certificate path.
+type CA struct {
+	inner *ephemCA
+}
+
+// NewCA creates a new ephemeral root CA whose private key stays strictly in memory.
+func NewCA() (*CA, error) {
+	inner, err := newEphemCA()
+	if err != nil {
+		return nil, err
+	}
+	return &CA{inner: inner}, nil
+}
+
+// CertPath returns the path to the temporary public CA certificate PEM file.
+func (c *CA) CertPath() string {
+	return c.inner.certPEM
+}
+
+// LeafCertificate returns a cached or newly signed TLS certificate for host.
+func (c *CA) LeafCertificate(host string) (*tls.Certificate, error) {
+	return c.inner.leafCertificate(host)
+}
+
+// Close removes the temporary CA certificate directory.
+func (c *CA) Close() error {
+	return c.inner.Close()
+}
