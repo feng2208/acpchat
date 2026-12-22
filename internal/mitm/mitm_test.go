@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -720,4 +722,322 @@ func TestProxyPassthroughGzipStreamAndError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInspectAgentRequestAuxiliary(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		body    string
+		wantAux bool
+	}{
+		{
+			name:    "title generator without tools",
+			body:    `{"model":"m","messages":[{"role":"system","content":"You are a title generator. Generate a short title."},{"role":"user","content":"hi"}]}`,
+			wantAux: true,
+		},
+		{
+			name:    "title generator multipart content without tools",
+			body:    `{"model":"m","messages":[{"role":"system","content":[{"type":"text","text":"Output only the title for this chat."}]},{"role":"user","content":"hi"}]}`,
+			wantAux: true,
+		},
+		{
+			name:    "title prompt with tools is not auxiliary",
+			body:    `{"model":"m","tools":[{"type":"function"}],"messages":[{"role":"system","content":"You are a title generator."}]}`,
+			wantAux: false,
+		},
+		{
+			name:    "main opencode system prompt with hi",
+			body:    `{"model":"m","messages":[{"role":"system","content":"You are an AI agent running in OpenCode, a coding agent harness."},{"role":"user","content":"hi"}]}`,
+			wantAux: false,
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			info := inspectAgentRequest([]byte(tc.body), "", defaultMaxCaptureBytes)
+			if info.isAuxiliary != tc.wantAux {
+				t.Fatalf("isAuxiliary = %v, want %v", info.isAuxiliary, tc.wantAux)
+			}
+		})
+	}
+}
+
+func TestProxyBlocksUnhijackedAndAuxiliaryRequests(t *testing.T) {
+	t.Parallel()
+
+	var upstreamHits atomic.Int32
+	var gotUpstreamBody []byte
+	var mu sync.Mutex
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotUpstreamBody = raw
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"ok\":true}\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	traceCh := make(chan Trace, 8)
+	p, err := New(func(tr Trace) { traceCh <- tr })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.SetBlockUnhijacked(true)
+
+	agentClient := newTestProxyClient(t, p, upstream)
+	postAgent := func(body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := agentClient.Do(req)
+		if err != nil {
+			t.Fatalf("agent request failed: %v", err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode, string(raw)
+	}
+
+	clientBody := []byte(`{"model":"real-model","messages":[{"role":"user","content":"from-client"}],"stream":true}`)
+	clientRec := httptest.NewRecorder()
+	pt := NewPassthrough(t.Context(), clientBody, clientRec)
+	p.SetPassthrough(pt)
+
+	// 1. Auxiliary title-generation request arrives first: must be blocked locally and NOT claim pt.
+	code, respBody := postAgent(`{"model":"dummy","stream":true,"messages":[{"role":"system","content":"You are a title generator."},{"role":"user","content":"hi"}]}`)
+	if code != http.StatusOK || !strings.Contains(respBody, `"finish_reason":"stop"`) {
+		t.Fatalf("aux request unexpected response: %d %s", code, respBody)
+	}
+	if pt.Handled() {
+		t.Fatal("auxiliary request must not claim active passthrough")
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("auxiliary request leaked to upstream: hits=%d", upstreamHits.Load())
+	}
+
+	// 2. Main request arrives next: must claim pt and forward clientBody to upstream.
+	code, respBody = postAgent(`{"model":"dummy","stream":true,"messages":[{"role":"system","content":"You are an AI agent running in OpenCode."},{"role":"user","content":"hi"}]}`)
+	if code != http.StatusOK || !strings.Contains(respBody, `"finish_reason":"stop"`) {
+		t.Fatalf("main request unexpected agent response: %d %s", code, respBody)
+	}
+	if !pt.Handled() || pt.Err() != nil {
+		t.Fatalf("expected pt handled without error, got handled=%v err=%v", pt.Handled(), pt.Err())
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("expected exactly 1 upstream hit, got %d", upstreamHits.Load())
+	}
+	mu.Lock()
+	if !bytes.Equal(gotUpstreamBody, clientBody) {
+		t.Fatalf("upstream got %q, want %q", gotUpstreamBody, clientBody)
+	}
+	mu.Unlock()
+	if !strings.Contains(clientRec.Body.String(), `"ok":true`) {
+		t.Fatalf("client did not receive upstream response: %q", clientRec.Body.String())
+	}
+
+	// 3. Second main request in the same turn (after pt claimed): must be blocked locally.
+	code, respBody = postAgent(`{"model":"dummy","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != http.StatusOK || !strings.Contains(respBody, `"finish_reason":"stop"`) {
+		t.Fatalf("second request unexpected response: %d %s", code, respBody)
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("second request leaked to upstream: hits=%d", upstreamHits.Load())
+	}
+
+	// 4. Idle request when activePT is nil: must be blocked locally.
+	p.SetPassthrough(nil)
+	code, respBody = postAgent(`{"model":"dummy","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != http.StatusOK || !strings.Contains(respBody, `"finish_reason":"stop"`) {
+		t.Fatalf("idle request unexpected response: %d %s", code, respBody)
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("idle request leaked to upstream: hits=%d", upstreamHits.Load())
+	}
+}
+
+func TestProxyPassthroughSurvivesAgentDisconnect(t *testing.T) {
+	t.Parallel()
+
+	upstreamRelease := make(chan struct{})
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"part\":1}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		select {
+		case <-upstreamRelease:
+			_, _ = io.WriteString(w, "data: {\"part\":2}\n\ndata: [DONE]\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+
+	p, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	clientRec := newSyncResponseWriter()
+	pt := NewPassthrough(t.Context(), []byte(`{"model":"real","stream":true}`), clientRec)
+	p.SetPassthrough(pt)
+	defer p.SetPassthrough(nil)
+
+	agentClient := newTestProxyClient(t, p, upstream)
+	agentCtx, cancelAgent := context.WithCancel(t.Context())
+	req, err := http.NewRequestWithContext(agentCtx, http.MethodPost, upstream.URL+"/v1/chat/completions", strings.NewReader(`{"model":"dummy","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	agentDone := make(chan error, 1)
+	go func() {
+		resp, doErr := agentClient.Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		agentDone <- doErr
+	}()
+
+	// Wait briefly until first chunk reaches clientRec, then abort the agent request.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(clientRec.bodyString(), `"part":1`) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(clientRec.bodyString(), `"part":1`) {
+		close(upstreamRelease)
+		t.Fatalf("did not receive first chunk before agent disconnect: %q", clientRec.bodyString())
+	}
+
+	cancelAgent()
+	<-agentDone
+	close(upstreamRelease)
+
+	// Wait for passthrough to complete writing the second chunk.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(clientRec.bodyString(), "data: [DONE]") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(clientRec.bodyString(), `"part":2`) || !strings.Contains(clientRec.bodyString(), "data: [DONE]") {
+		t.Fatalf("agent disconnect truncated client stream: %q (err=%v)", clientRec.bodyString(), pt.Err())
+	}
+	if pt.Err() != nil {
+		t.Fatalf("unexpected passthrough error after agent disconnect: %v", pt.Err())
+	}
+}
+
+func TestProxySuppressesContextCanceledAfterDone(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"chunk\":\"ok\"}\n\ndata: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		// Keep connection open until the agent cancels after seeing [DONE].
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	traceCh := make(chan Trace, 1)
+	p, err := New(func(tr Trace) { traceCh <- tr })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	agentClient := newTestProxyClient(t, p, upstream)
+	ctx, cancel := context.WithCancel(t.Context())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstream.URL+"/v1/chat/completions", strings.NewReader(`{"model":"demo","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := agentClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+
+	var buf bytes.Buffer
+	tmp := make([]byte, 1024)
+	for !strings.Contains(buf.String(), "data: [DONE]") {
+		n, readErr := resp.Body.Read(tmp)
+		if n > 0 {
+			buf.Write(tmp[:n])
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	// Cancel just like OpenCode does right after observing [DONE].
+	cancel()
+	resp.Body.Close()
+
+	select {
+	case tr := <-traceCh:
+		if tr.Error != "" {
+			t.Fatalf("expected error suppressed after [DONE], got %q", tr.Error)
+		}
+		if !strings.Contains(tr.ResponseBody, "data: [DONE]") {
+			t.Fatalf("expected [DONE] in trace ResponseBody, got %q", tr.ResponseBody)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for trace")
+	}
+}
+
+type syncResponseWriter struct {
+	mu      sync.Mutex
+	headers http.Header
+	status  int
+	buf     bytes.Buffer
+}
+
+func newSyncResponseWriter() *syncResponseWriter {
+	return &syncResponseWriter{headers: make(http.Header)}
+}
+
+func (w *syncResponseWriter) Header() http.Header { return w.headers }
+
+func (w *syncResponseWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	w.status = code
+	w.mu.Unlock()
+}
+
+func (w *syncResponseWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *syncResponseWriter) Flush() {}
+
+func (w *syncResponseWriter) bodyString() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }

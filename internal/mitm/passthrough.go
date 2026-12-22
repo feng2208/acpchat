@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -72,6 +73,47 @@ func (pt *Passthrough) markWroteHeader() {
 	pt.wroteHeader.Store(true)
 }
 
+type agentRequestInfo struct {
+	wantsStream bool
+	model       string
+	isAuxiliary bool
+}
+
+type agentReqMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
+func (m agentReqMessage) contentText() string {
+	if len(m.Content) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(m.Content, &s); err == nil {
+		return s
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(m.Content, &parts); err == nil {
+		var b strings.Builder
+		for _, p := range parts {
+			b.WriteString(p.Text)
+		}
+		return b.String()
+	}
+	return ""
+}
+
+func readAndDrainBody(body io.ReadCloser, maxBytes int) []byte {
+	if body == nil || body == http.NoBody {
+		return nil
+	}
+	raw, _ := io.ReadAll(io.LimitReader(body, int64(maxBytes)))
+	_, _ = io.Copy(io.Discard, body)
+	return raw
+}
+
 func isSingleGzipEncoding(contentEncoding string) bool {
 	encs := parseContentEncodings(contentEncoding)
 	return len(encs) == 1 && (encs[0] == "gzip" || encs[0] == "x-gzip")
@@ -90,10 +132,10 @@ func compressGzip(data []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func inspectAgentRequest(raw []byte, contentEncoding string, maxBytes int) (wantsStream bool, model string) {
-	wantsStream = true
+func inspectAgentRequest(raw []byte, contentEncoding string, maxBytes int) agentRequestInfo {
+	info := agentRequestInfo{wantsStream: true}
 	if len(raw) == 0 {
-		return wantsStream, ""
+		return info
 	}
 	data := raw
 	encs := parseContentEncodings(contentEncoding)
@@ -108,30 +150,56 @@ func inspectAgentRequest(raw []byte, contentEncoding string, maxBytes int) (want
 		case "deflate":
 			r, err = zlib.NewReader(bytes.NewReader(data))
 		default:
-			return wantsStream, ""
+			return info
 		}
 		if err != nil {
-			return wantsStream, ""
+			return info
 		}
 		decoded, readErr := io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
 		_ = r.Close()
 		if readErr != nil || len(decoded) > maxBytes {
-			return wantsStream, ""
+			return info
 		}
 		data = decoded
 	}
 
 	var meta struct {
-		Stream *bool  `json:"stream"`
-		Model  string `json:"model"`
+		Stream   *bool             `json:"stream"`
+		Model    string            `json:"model"`
+		Tools    []json.RawMessage `json:"tools"`
+		Messages []agentReqMessage `json:"messages"`
 	}
 	if err := json.Unmarshal(data, &meta); err != nil {
-		return wantsStream, ""
+		return info
 	}
 	if meta.Stream != nil {
-		wantsStream = *meta.Stream
+		info.wantsStream = *meta.Stream
 	}
-	return wantsStream, meta.Model
+	info.model = meta.Model
+	info.isAuxiliary = isAuxiliaryAgentRequest(meta.Messages, meta.Tools)
+	return info
+}
+
+// isAuxiliaryAgentRequest detects non-primary background calls (such as title generation)
+// so they do not consume the active /v2/chat/completions passthrough slot.
+func isAuxiliaryAgentRequest(messages []agentReqMessage, tools []json.RawMessage) bool {
+	if len(tools) > 0 || len(messages) == 0 {
+		return false
+	}
+	for _, msg := range messages {
+		if !strings.EqualFold(msg.Role, "system") {
+			continue
+		}
+		lower := strings.ToLower(msg.contentText())
+		if strings.Contains(lower, "title generator") ||
+			strings.Contains(lower, "generate a title") ||
+			strings.Contains(lower, "short title") ||
+			strings.Contains(lower, "concise title") ||
+			strings.Contains(lower, "output only the title") {
+			return true
+		}
+	}
+	return false
 }
 
 func writeSyntheticAgentStop(w http.ResponseWriter, stream bool, model string) {

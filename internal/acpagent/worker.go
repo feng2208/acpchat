@@ -159,6 +159,9 @@ func (w *AgentWorker) Start(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("start mitm proxy for agent %q: %w", w.cfg.Name, err)
 		}
+		if !w.cfg.ChatModeEnabled() {
+			proxy.SetBlockUnhijacked(true)
+		}
 		w.procMu.Lock()
 		w.mitm = proxy
 		w.procMu.Unlock()

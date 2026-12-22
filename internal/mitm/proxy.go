@@ -57,8 +57,11 @@ type Proxy struct {
 	onTrace         func(Trace)
 	maxCaptureBytes int
 
-	ptMu     sync.RWMutex
-	activePT *Passthrough
+	ptMu            sync.RWMutex
+	activePT        *Passthrough
+	blockUnhijacked atomic.Bool
+	shutdownCtx     context.Context
+	shutdownCancel  context.CancelFunc
 
 	closing atomic.Bool
 	once    sync.Once
@@ -93,6 +96,7 @@ func New(onTrace func(Trace)) (*Proxy, error) {
 		ExpectContinueTimeout: time.Second,
 	}
 
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	p := &Proxy{
 		ca:              ca,
 		listener:        ln,
@@ -101,6 +105,8 @@ func New(onTrace func(Trace)) (*Proxy, error) {
 		dialer:          dialer,
 		onTrace:         onTrace,
 		maxCaptureBytes: defaultMaxCaptureBytes,
+		shutdownCtx:     shutdownCtx,
+		shutdownCancel:  shutdownCancel,
 	}
 	transport.DialTLSContext = p.dialTLSWithFingerprint
 
@@ -178,11 +184,18 @@ func (p *Proxy) getPassthrough() *Passthrough {
 	return pt
 }
 
+// SetBlockUnhijacked controls whether unhijacked POST /chat/completions requests are
+// short-circuited locally with a synthetic empty stop instead of being forwarded upstream.
+func (p *Proxy) SetBlockUnhijacked(block bool) {
+	p.blockUnhijacked.Store(block)
+}
+
 // Close shuts down the proxy listeners, idle connections, and removes the temporary CA certificate file.
 func (p *Proxy) Close() error {
 	var closeErr error
 	p.once.Do(func() {
 		p.closing.Store(true)
+		p.shutdownCancel()
 		_ = p.mitmListener.Close()
 		_ = p.proxyServer.Close()
 		_ = p.mitmServer.Close()
@@ -376,9 +389,21 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 	fullURL := outURL.String()
 	isChatURL := shouldTraceURL(fullURL)
 	if isChatURL && r.Method == http.MethodPost {
-		if pt := p.getPassthrough(); pt != nil && pt.TryClaim() {
-			p.handlePassthrough(w, r, pt, fullURL, start)
-			return
+		pt := p.getPassthrough()
+		block := p.blockUnhijacked.Load()
+		if pt != nil || block {
+			origReqBody := readAndDrainBody(r.Body, p.maxCaptureBytes)
+			agentInfo := inspectAgentRequest(origReqBody, r.Header.Get("Content-Encoding"), p.maxCaptureBytes)
+			if pt != nil && !agentInfo.isAuxiliary && pt.TryClaim() {
+				p.handlePassthrough(w, r, pt, fullURL, start, agentInfo)
+				return
+			}
+			if block {
+				p.handleBlockedChatRequest(w, r, fullURL, start, origReqBody, agentInfo)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(origReqBody))
+			r.ContentLength = int64(len(origReqBody))
 		}
 	}
 	shouldTrace := isChatURL && p.onTrace != nil
@@ -453,6 +478,7 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 	if shouldTrace {
 		respBuf = newLimitedBuffer(p.maxCaptureBytes)
 	}
+	var readErrFinal error
 	buf := make([]byte, 32*1024)
 	for {
 		n, readErr := resp.Body.Read(buf)
@@ -471,8 +497,8 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 			}
 		}
 		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) && shouldTrace {
-				trace.Error = fmt.Sprintf("read upstream response: %v", readErr)
+			if !errors.Is(readErr, io.EOF) {
+				readErrFinal = readErr
 			}
 			break
 		}
@@ -486,20 +512,48 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 			respTrunc,
 			p.maxCaptureBytes,
 		)
+		if readErrFinal != nil && trace.Error == "" {
+			// Ignore context canceled after the SSE stream already delivered [DONE].
+			if !(errors.Is(readErrFinal, context.Canceled) && strings.Contains(trace.ResponseBody, "data: [DONE]")) {
+				trace.Error = fmt.Sprintf("read upstream response: %v", readErrFinal)
+			}
+		}
 		trace.Duration = time.Since(start)
 		p.emit(trace)
 	}
 }
 
-func (p *Proxy) handlePassthrough(w http.ResponseWriter, r *http.Request, pt *Passthrough, fullURL string, start time.Time) {
-	shouldTrace := p.onTrace != nil
-
-	var origReqBody []byte
-	if r.Body != nil && r.Body != http.NoBody {
-		origReqBody, _ = io.ReadAll(io.LimitReader(r.Body, int64(p.maxCaptureBytes)))
-		_, _ = io.Copy(io.Discard, r.Body)
+func (p *Proxy) handleBlockedChatRequest(w http.ResponseWriter, r *http.Request, fullURL string, start time.Time, origReqBody []byte, agentInfo agentRequestInfo) {
+	if p.onTrace != nil {
+		reqBodyLog, reqTrunc := decodeBodyForLog(
+			origReqBody,
+			r.Header.Get("Content-Encoding"),
+			false,
+			p.maxCaptureBytes,
+		)
+		statusText := "200 OK (blocked locally)"
+		if agentInfo.isAuxiliary {
+			statusText = "200 OK (blocked auxiliary locally)"
+		}
+		p.emit(Trace{
+			Timestamp:            start,
+			Method:               r.Method,
+			URL:                  fullURL,
+			RequestHeaders:       RedactHeaders(r.Header),
+			RequestBody:          reqBodyLog,
+			RequestBodyTruncated: reqTrunc,
+			StatusCode:           http.StatusOK,
+			Status:               statusText,
+			ResponseBody:         "[blocked locally: returned synthetic empty stop to agent]",
+			Duration:             time.Since(start),
+		})
 	}
-	agentWantsStream, agentModel := inspectAgentRequest(origReqBody, r.Header.Get("Content-Encoding"), p.maxCaptureBytes)
+	writeSyntheticAgentStop(w, agentInfo.wantsStream, agentInfo.model)
+}
+
+func (p *Proxy) handlePassthrough(w http.ResponseWriter, r *http.Request, pt *Passthrough, fullURL string, start time.Time, agentInfo agentRequestInfo) {
+	shouldTrace := p.onTrace != nil
+	agentWantsStream, agentModel := agentInfo.wantsStream, agentInfo.model
 
 	outHeader := cloneAndStripHopByHop(r.Header)
 	origEncoding := r.Header.Get("Content-Encoding")
@@ -548,7 +602,9 @@ func (p *Proxy) handlePassthrough(w http.ResponseWriter, r *http.Request, pt *Pa
 		}
 	}
 
-	reqCtx, cancel := context.WithCancel(r.Context())
+	// Tie the upstream request strictly to the client and proxy shutdown, not the agent's
+	// local request context, so an agent abort/timeout cannot truncate the client's stream.
+	reqCtx, cancel := context.WithCancel(p.shutdownCtx)
 	defer cancel()
 	if pt.ClientCtx != nil {
 		stop := context.AfterFunc(pt.ClientCtx, cancel)
@@ -625,6 +681,9 @@ func (p *Proxy) handlePassthrough(w http.ResponseWriter, r *http.Request, pt *Pa
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) {
 				err := fmt.Errorf("read passthrough upstream response: %w", readErr)
+				if errors.Is(reqCtx.Err(), context.Canceled) {
+					err = fmt.Errorf("read passthrough upstream response (client canceled): %w", readErr)
+				}
 				pt.setError(err)
 				if shouldTrace {
 					trace.Error = err.Error()
