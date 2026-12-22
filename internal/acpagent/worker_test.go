@@ -1439,13 +1439,17 @@ func TestWorkerPassthroughAutoMITMAndSessionReuse(t *testing.T) {
 
 	w.procMu.Lock()
 	proxy := w.mitm
+	warmupSess := w.passthroughSessionID
 	w.procMu.Unlock()
 	if proxy == nil {
 		t.Fatal("expected MITM proxy auto-started when chat_mode=false")
 	}
+	if warmupSess == "" {
+		t.Fatal("expected passthroughSessionID created and warmed up during Start()")
+	}
 
 	// Verify helper agent does not hit /chat/completions -> ErrPassthroughNotIntercepted,
-	// AND verify passthroughSessionID is created once and reused across calls without SQLite storage.
+	// AND verify the stale warmed-up session is retried once and replaced with a new session.
 	pt1 := mitm.NewPassthrough(context.Background(), []byte(`{"model":"real-model"}`), nil)
 	_, err1 := w.EnqueueAndRun(context.Background(), RunRequest{Model: agCfg.Models[0], Passthrough: pt1})
 	if !errors.Is(err1, ErrPassthroughNotIntercepted) {
@@ -1454,8 +1458,8 @@ func TestWorkerPassthroughAutoMITMAndSessionReuse(t *testing.T) {
 	w.procMu.Lock()
 	sess1 := w.passthroughSessionID
 	w.procMu.Unlock()
-	if sess1 == "" {
-		t.Fatal("expected passthroughSessionID cached after first call")
+	if sess1 == "" || sess1 == warmupSess {
+		t.Fatalf("expected stale warmup session %q replaced on retry, got %q", warmupSess, sess1)
 	}
 
 	pt2 := mitm.NewPassthrough(context.Background(), []byte(`{"model":"real-model"}`), nil)

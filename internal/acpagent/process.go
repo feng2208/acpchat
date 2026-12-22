@@ -13,7 +13,11 @@ import (
 	"time"
 
 	acp "github.com/coder/acp-go-sdk"
+
+	"acpchat/internal/mitm"
 )
+
+const passthroughWarmupTimeout = 45 * time.Second
 
 func (w *AgentWorker) spawnAndInit(ctx context.Context) error {
 	if w.closing.Load() || ctx.Err() != nil {
@@ -78,6 +82,11 @@ func (w *AgentWorker) spawnAndInit(ctx context.Context) error {
 		w.inspectAndPrintStartupOptions(initCtx, conn, initResp.AgentCapabilities)
 	}
 
+	var warmupSessionID string
+	if !w.cfg.ChatModeEnabled() && proxy != nil {
+		warmupSessionID = w.warmupPassthroughSession(ctx, conn, proxy)
+	}
+
 	w.procMu.Lock()
 	if w.closing.Load() || ctx.Err() != nil {
 		w.procMu.Unlock()
@@ -98,7 +107,7 @@ func (w *AgentWorker) spawnAndInit(ctx context.Context) error {
 	w.conn = conn
 	w.caps = initResp.AgentCapabilities
 	w.liveSessions = make(map[string]*liveSessionState)
-	w.passthroughSessionID = ""
+	w.passthroughSessionID = warmupSessionID
 	w.deadCh = deadCh
 	close(w.restartedCh)
 	w.restartedCh = make(chan struct{})
@@ -112,6 +121,43 @@ func (w *AgentWorker) spawnAndInit(ctx context.Context) error {
 		initResp.AgentCapabilities.PromptCapabilities.Audio,
 	)
 	return nil
+}
+
+// warmupPassthroughSession creates the reusable passthrough session and runs one real
+// prompt through the proxy before unhijacked request blocking is re-enabled, so one-time
+// initialization and title-generation requests complete during startup rather than on client traffic.
+func (w *AgentWorker) warmupPassthroughSession(ctx context.Context, conn *acp.ClientSideConnection, proxy *mitm.Proxy) string {
+	if w.closing.Load() || ctx.Err() != nil {
+		return ""
+	}
+	start := time.Now()
+	warmupCtx, cancel := context.WithTimeout(ctx, passthroughWarmupTimeout)
+	defer cancel()
+
+	// Temporarily allow outbound /chat/completions during startup warmup, always restoring blocking.
+	proxy.SetBlockUnhijacked(false)
+	defer proxy.SetBlockUnhijacked(true)
+
+	newResp, err := conn.NewSession(warmupCtx, acp.NewSessionRequest{
+		Cwd:        w.cfg.Cwd,
+		McpServers: []acp.McpServer{},
+	})
+	if err != nil {
+		log.Printf("[agent:%s] passthrough warmup session/new failed (continuing): %v", w.cfg.Name, err)
+		return ""
+	}
+	sessionID := string(newResp.SessionId)
+
+	if _, err := conn.Prompt(warmupCtx, acp.PromptRequest{
+		SessionId: newResp.SessionId,
+		Prompt:    []acp.ContentBlock{acp.TextBlock("hi")},
+	}); err != nil {
+		log.Printf("[agent:%s] passthrough warmup prompt failed (session=%s, continuing with blocking enabled): %v", w.cfg.Name, sessionID, err)
+		return sessionID
+	}
+
+	log.Printf("[agent:%s] passthrough session warmed up (session=%s, took=%s)", w.cfg.Name, sessionID, time.Since(start).Round(time.Millisecond))
+	return sessionID
 }
 
 func drainStderr(name string, r io.Reader) {
