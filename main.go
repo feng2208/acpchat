@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,6 +23,7 @@ func main() {
 	configPath := flag.String("config", "config.yaml", "path to YAML configuration file")
 	debug := flag.Bool("debug", false, "print formatted 4-part request/agent/response traces to terminal")
 	debugMITM := flag.Bool("debug-mitm", false, "start loopback MITM proxy for agent subprocesses and print redacted /chat/completions HTTP traces")
+	dumpMITMDir := flag.String("dump-mitm-dir", "", "directory to save untruncated /chat/completions request bodies when -debug-mitm is enabled (defaults to data_dir)")
 	flag.Parse()
 
 	cfg, err := config.Load(*configPath)
@@ -44,6 +46,16 @@ func main() {
 
 	dbg := debuglog.New(*debug)
 	dbg.SetMITMEnabled(*debugMITM)
+	resolvedDumpDir := ""
+	if *debugMITM {
+		resolvedDumpDir = strings.TrimSpace(*dumpMITMDir)
+		if resolvedDumpDir == "" {
+			resolvedDumpDir = cfg.DataDir
+		}
+		if err := dbg.SetMITMDumpDir(resolvedDumpDir); err != nil {
+			log.Fatalf("set mitm dump dir: %v", err)
+		}
+	}
 	manager, err := acpagent.NewManager(rootCtx, cfg, st, dbg)
 	if err != nil {
 		log.Fatalf("start agents: %v", err)
@@ -63,7 +75,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("acpchat listening on http://%s (models=%v, debug=%v, debug_mitm=%v)", cfg.Listen, cfg.ModelIDs(), *debug, *debugMITM)
+		log.Printf("acpchat listening on http://%s (models=%v, debug=%v, debug_mitm=%v, dump_mitm_dir=%q)", cfg.Listen, cfg.ModelIDs(), *debug, *debugMITM, resolvedDumpDir)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

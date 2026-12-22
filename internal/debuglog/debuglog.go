@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,8 @@ import (
 type Logger struct {
 	enabled     bool
 	mitmEnabled bool
+	mitmDumpDir string
+	mitmDumpSeq uint64
 	mu          sync.Mutex
 	out         io.Writer
 }
@@ -49,6 +52,23 @@ func (l *Logger) SetMITMEnabled(enabled bool) {
 	l.mu.Lock()
 	l.mitmEnabled = enabled
 	l.mu.Unlock()
+}
+
+// SetMITMDumpDir configures a directory where untruncated /chat/completions MITM request bodies are saved.
+func (l *Logger) SetMITMDumpDir(dir string) error {
+	if l == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(dir)
+	if trimmed != "" {
+		if err := os.MkdirAll(trimmed, 0o755); err != nil {
+			return fmt.Errorf("create mitm dump dir %q: %w", trimmed, err)
+		}
+	}
+	l.mu.Lock()
+	l.mitmDumpDir = trimmed
+	l.mu.Unlock()
+	return nil
 }
 
 // MITMEnabled reports whether MITM HTTP tracing is active.
@@ -102,6 +122,11 @@ func (l *Logger) PrintMITMTrace(t MITMTrace) {
 	}
 	writeSection(&b, "1. Agent 发出的 HTTP 请求头 (Request Headers)", t.RequestHeaders)
 	if t.RequestBody != "" {
+		if dumpPath, dumpErr := l.saveMITMRequestBody(ts, t.Agent, t.RequestBody); dumpErr != nil {
+			fmt.Fprintf(&b, "Save raw request body failed: %v\n", dumpErr)
+		} else if dumpPath != "" {
+			fmt.Fprintf(&b, "Saved raw request body: %s\n", dumpPath)
+		}
 		writeBodySection(&b, "2. Agent 发出的 HTTP Body (Request Body)", t.RequestBody, t.RequestBodyTruncated)
 	}
 	if t.StatusCode > 0 || len(t.ResponseHeaders) > 0 {
@@ -124,6 +149,44 @@ func (l *Logger) PrintMITMTrace(t MITMTrace) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	_, _ = io.WriteString(l.out, b.String())
+}
+
+func (l *Logger) saveMITMRequestBody(ts time.Time, agent, body string) (string, error) {
+	l.mu.Lock()
+	dir := l.mitmDumpDir
+	var seq uint64
+	if dir != "" {
+		l.mitmDumpSeq++
+		seq = l.mitmDumpSeq
+	}
+	l.mu.Unlock()
+	if dir == "" {
+		return "", nil
+	}
+	safeAgent := sanitizeFilenameToken(agent)
+	name := fmt.Sprintf("mitm_req_%s_%04d_%s.json", ts.Format("20060102_150405.000"), seq, safeAgent)
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func sanitizeFilenameToken(s string) string {
+	if s == "" {
+		return "agent"
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
 }
 
 func writeBodySection(b *strings.Builder, title, body string, truncated bool) {
