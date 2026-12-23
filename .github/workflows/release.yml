@@ -1,0 +1,80 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Optional release tag name (defaults to build-<timestamp>-<short-sha>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build amd64 binaries
+        env:
+          CGO_ENABLED: "0"
+          GOARCH: amd64
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          GOOS=linux go build -trimpath -ldflags="-s -w" -o dist/acpchat-linux-amd64 .
+          GOOS=windows go build -trimpath -ldflags="-s -w" -o dist/acpchat-windows-amd64.exe .
+          GOOS=linux go build -trimpath -ldflags="-s -w" -o dist/ocproxy-linux-amd64 ./cmd/ocproxy
+          GOOS=windows go build -trimpath -ldflags="-s -w" -o dist/ocproxy-windows-amd64.exe ./cmd/ocproxy
+          (cd dist && sha256sum acpchat-* ocproxy-* > checksums.txt)
+
+      - name: Determine release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            tag="$REF_NAME"
+          else
+            short_sha="${COMMIT_SHA:0:7}"
+            tag="build-$(date -u +%Y%m%d-%H%M%S)-${short_sha}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/acpchat-linux-amd64
+            dist/acpchat-windows-amd64.exe
+            dist/ocproxy-linux-amd64
+            dist/ocproxy-windows-amd64.exe
+            dist/checksums.txt
