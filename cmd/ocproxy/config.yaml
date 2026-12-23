@@ -21,3 +21,23 @@ opencode_client: "acp"
 # Optional fixed 16-hex project id and ses_* session id (auto-generated at startup when empty)
 opencode_project: ""
 opencode_session: ""
+
+# Rewrite rules below are ONLY applied when ALL headers listed in opencode_headers are absent from the client request.
+# opencode_headers:
+#   - "X-Opencode-Client"
+#   - "X-Opencode-Session"
+#
+# system_msg: "you are good ai."
+#
+# req_body:
+#   tools:
+#     - type: function
+#       function:
+#         name: read
+#   config:
+#     - max_completion_tokens: 32000
+#     - temperature: "" # null or "" deletes the field; 0 and false are preserved
+#
+# req_headers:
+#   - "Connection": ["keep-alive"]
+#   - "X-Custom-Header": "" # null, "", or [] deletes the header

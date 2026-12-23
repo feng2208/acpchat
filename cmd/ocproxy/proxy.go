@@ -179,14 +179,19 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	shouldRewrite := !hasAnyOpencodeHeader(r.Header, ps.cfg.OpencodeHeaders)
 	sendBody := rawBody
-	if !isSingleGzipEncoding(r.Header.Get("Content-Encoding")) {
-		compressed, gzErr := compressGzip(rawBody)
-		if gzErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to compress request body", "server_error", "gzip_error")
-			return
+	bodyIsGzip := isSingleGzipEncoding(r.Header.Get("Content-Encoding"))
+	rewritten := false
+	if shouldRewrite && hasAnyBodyRewrite(ps.cfg) {
+		nextBody, nextGzip, changed, rwErr := rewriteRequestBody(rawBody, r.Header.Get("Content-Encoding"), ps.cfg)
+		if rwErr != nil && ps.debug {
+			log.Printf("[ocproxy] body rewrite skipped: %v", rwErr)
+		} else if changed {
+			sendBody = nextBody
+			bodyIsGzip = nextGzip
+			rewritten = true
 		}
-		sendBody = compressed
 	}
 
 	traceID, err := randomHex(16)
@@ -206,22 +211,17 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 		contentType = "application/json"
 	}
 
-	outReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, ps.upstreamURL.String(), bytes.NewReader(sendBody))
+	outReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, ps.upstreamURL.String(), nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to build upstream request", "server_error", "request_build_error")
 		return
 	}
 	outReq.Host = ps.upstreamURL.Host
-	outReq.ContentLength = int64(len(sendBody))
-	outReq.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(sendBody)), nil
-	}
 
 	outReq.Header.Set("Accept", "*/*")
 	outReq.Header.Set("Accept-Encoding", ps.cfg.AcceptEncoding)
 	outReq.Header.Set("Content-Type", contentType)
 	outReq.Header.Set("Content-Encoding", "gzip")
-	outReq.Header.Set("Content-Length", strconv.Itoa(len(sendBody)))
 	outReq.Header.Set("User-Agent", ps.cfg.UserAgent)
 	outReq.Header.Set("X-Opencode-Client", ps.cfg.OpencodeClient)
 	outReq.Header.Set("X-Opencode-Project", ps.cfg.OpencodeProject)
@@ -237,6 +237,36 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 	} else if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
 		outReq.Header.Set("Authorization", auth)
 	}
+
+	if shouldRewrite && len(ps.cfg.ReqHeaders) > 0 {
+		applyHeaderRewrites(outReq.Header, ps.cfg.ReqHeaders)
+	}
+
+	wantGzip := isSingleGzipEncoding(outReq.Header.Get("Content-Encoding"))
+	if wantGzip && !bodyIsGzip {
+		compressed, gzErr := compressGzip(sendBody)
+		if gzErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to compress request body", "server_error", "gzip_error")
+			return
+		}
+		sendBody = compressed
+		bodyIsGzip = true
+	} else if !wantGzip && bodyIsGzip && strings.TrimSpace(outReq.Header.Get("Content-Encoding")) == "" {
+		decoded, decErr := decompressGzip(sendBody, maxRequestBodyBytes)
+		if decErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to decompress request body", "server_error", "gzip_error")
+			return
+		}
+		sendBody = decoded
+		bodyIsGzip = false
+	}
+
+	outReq.Body = io.NopCloser(bytes.NewReader(sendBody))
+	outReq.ContentLength = int64(len(sendBody))
+	outReq.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(sendBody)), nil
+	}
+	outReq.Header.Set("Content-Length", strconv.Itoa(len(sendBody)))
 
 	resp, err := ps.transport.RoundTrip(outReq)
 	if err != nil {
@@ -271,10 +301,12 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 	}
 
 	if ps.debug {
-		log.Printf("[ocproxy] POST %s -> %d (req=%dB gzip, resp=%dB enc=%q, session=%s, took=%s)",
+		log.Printf("[ocproxy] POST %s -> %d (req=%dB enc=%q rewritten=%v, resp=%dB enc=%q, session=%s, took=%s)",
 			ps.upstreamURL.String(),
 			resp.StatusCode,
 			len(sendBody),
+			outReq.Header.Get("Content-Encoding"),
+			rewritten,
 			totalBytes,
 			resp.Header.Get("Content-Encoding"),
 			sessionID,

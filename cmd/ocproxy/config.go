@@ -22,16 +22,187 @@ const (
 
 // Config holds runtime settings for ocproxy.
 type Config struct {
-	Listen          string   `yaml:"listen"`
-	UpstreamURL     string   `yaml:"upstream_url"`
-	UpstreamAddress string   `yaml:"upstream_address"`
-	UpstreamAPIKey  string   `yaml:"upstream_api_key"`
-	APIKeys         []string `yaml:"api_keys"`
-	UserAgent       string   `yaml:"user_agent"`
-	AcceptEncoding  string   `yaml:"accept_encoding"`
-	OpencodeClient  string   `yaml:"opencode_client"`
-	OpencodeProject string   `yaml:"opencode_project"`
-	OpencodeSession string   `yaml:"opencode_session"`
+	Listen          string            `yaml:"listen"`
+	UpstreamURL     string            `yaml:"upstream_url"`
+	UpstreamAddress string            `yaml:"upstream_address"`
+	UpstreamAPIKey  string            `yaml:"upstream_api_key"`
+	APIKeys         []string          `yaml:"api_keys"`
+	UserAgent       string            `yaml:"user_agent"`
+	AcceptEncoding  string            `yaml:"accept_encoding"`
+	OpencodeClient  string            `yaml:"opencode_client"`
+	OpencodeProject string            `yaml:"opencode_project"`
+	OpencodeSession string            `yaml:"opencode_session"`
+	OpencodeHeaders []string          `yaml:"opencode_headers"`
+	SystemMsg       string            `yaml:"system_msg"`
+	ReqBody         ReqBodyRewrite    `yaml:"req_body"`
+	ReqHeaders      HeaderRewriteList `yaml:"req_headers"`
+}
+
+// ReqBodyRewrite configures JSON body mutations applied to non-opencode client requests.
+type ReqBodyRewrite struct {
+	Tools  []map[string]any `yaml:"tools"`
+	Config KeyValueList     `yaml:"config"`
+}
+
+// KeyValueEntry represents one top-level JSON field upsert or deletion.
+type KeyValueEntry struct {
+	Key    string
+	Value  any
+	Delete bool
+}
+
+// KeyValueList accepts either a YAML sequence of single-key maps or a plain YAML mapping.
+type KeyValueList []KeyValueEntry
+
+// UnmarshalYAML parses key/value config rules; null or empty string marks the key for deletion.
+func (l *KeyValueList) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.SequenceNode:
+		entries := make([]KeyValueEntry, 0, len(value.Content))
+		for i, item := range value.Content {
+			if item.Kind != yaml.MappingNode || len(item.Content) != 2 {
+				return fmt.Errorf("req_body.config[%d] must be a single-key mapping", i)
+			}
+			entry, err := parseKeyValueNode(item.Content[0], item.Content[1])
+			if err != nil {
+				return fmt.Errorf("req_body.config[%d]: %w", i, err)
+			}
+			entries = append(entries, entry)
+		}
+		*l = entries
+		return nil
+	case yaml.MappingNode:
+		entries := make([]KeyValueEntry, 0, len(value.Content)/2)
+		for i := 0; i < len(value.Content); i += 2 {
+			entry, err := parseKeyValueNode(value.Content[i], value.Content[i+1])
+			if err != nil {
+				return fmt.Errorf("req_body.config: %w", err)
+			}
+			entries = append(entries, entry)
+		}
+		*l = entries
+		return nil
+	default:
+		return fmt.Errorf("req_body.config must be a mapping or list of single-key mappings")
+	}
+}
+
+func parseKeyValueNode(keyNode, valNode *yaml.Node) (KeyValueEntry, error) {
+	var key string
+	if err := keyNode.Decode(&key); err != nil {
+		return KeyValueEntry{}, fmt.Errorf("invalid key: %w", err)
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return KeyValueEntry{}, fmt.Errorf("key must not be empty")
+	}
+	if valNode.Tag == "!!null" {
+		return KeyValueEntry{Key: key, Delete: true}, nil
+	}
+	var val any
+	if err := valNode.Decode(&val); err != nil {
+		return KeyValueEntry{}, fmt.Errorf("key %q invalid value: %w", key, err)
+	}
+	if val == nil {
+		return KeyValueEntry{Key: key, Delete: true}, nil
+	}
+	if s, ok := val.(string); ok && s == "" {
+		return KeyValueEntry{Key: key, Delete: true}, nil
+	}
+	return KeyValueEntry{Key: key, Value: val}, nil
+}
+
+// HeaderRewriteEntry represents one HTTP header upsert or deletion.
+type HeaderRewriteEntry struct {
+	Name   string
+	Values []string
+	Delete bool
+}
+
+// HeaderRewriteList accepts either a YAML sequence of single-key maps or a plain YAML mapping.
+type HeaderRewriteList []HeaderRewriteEntry
+
+// UnmarshalYAML parses header rewrite rules; null, "", or [] marks the header for deletion.
+func (l *HeaderRewriteList) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.SequenceNode:
+		entries := make([]HeaderRewriteEntry, 0, len(value.Content))
+		for i, item := range value.Content {
+			if item.Kind != yaml.MappingNode || len(item.Content) != 2 {
+				return fmt.Errorf("req_headers[%d] must be a single-key mapping", i)
+			}
+			entry, err := parseHeaderNode(item.Content[0], item.Content[1])
+			if err != nil {
+				return fmt.Errorf("req_headers[%d]: %w", i, err)
+			}
+			entries = append(entries, entry)
+		}
+		*l = entries
+		return nil
+	case yaml.MappingNode:
+		entries := make([]HeaderRewriteEntry, 0, len(value.Content)/2)
+		for i := 0; i < len(value.Content); i += 2 {
+			entry, err := parseHeaderNode(value.Content[i], value.Content[i+1])
+			if err != nil {
+				return fmt.Errorf("req_headers: %w", err)
+			}
+			entries = append(entries, entry)
+		}
+		*l = entries
+		return nil
+	default:
+		return fmt.Errorf("req_headers must be a mapping or list of single-key mappings")
+	}
+}
+
+func parseHeaderNode(keyNode, valNode *yaml.Node) (HeaderRewriteEntry, error) {
+	var name string
+	if err := keyNode.Decode(&name); err != nil {
+		return HeaderRewriteEntry{}, fmt.Errorf("invalid header name: %w", err)
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return HeaderRewriteEntry{}, fmt.Errorf("header name must not be empty")
+	}
+	if valNode.Tag == "!!null" {
+		return HeaderRewriteEntry{Name: name, Delete: true}, nil
+	}
+	switch valNode.Kind {
+	case yaml.SequenceNode:
+		var rawVals []any
+		if err := valNode.Decode(&rawVals); err != nil {
+			return HeaderRewriteEntry{}, fmt.Errorf("header %q invalid list value: %w", name, err)
+		}
+		vals := make([]string, 0, len(rawVals))
+		for _, item := range rawVals {
+			if item == nil {
+				continue
+			}
+			s := fmt.Sprint(item)
+			if s != "" {
+				vals = append(vals, s)
+			}
+		}
+		if len(vals) == 0 {
+			return HeaderRewriteEntry{Name: name, Delete: true}, nil
+		}
+		return HeaderRewriteEntry{Name: name, Values: vals}, nil
+	case yaml.ScalarNode:
+		var raw any
+		if err := valNode.Decode(&raw); err != nil {
+			return HeaderRewriteEntry{}, fmt.Errorf("header %q invalid value: %w", name, err)
+		}
+		if raw == nil {
+			return HeaderRewriteEntry{Name: name, Delete: true}, nil
+		}
+		s := fmt.Sprint(raw)
+		if s == "" {
+			return HeaderRewriteEntry{Name: name, Delete: true}, nil
+		}
+		return HeaderRewriteEntry{Name: name, Values: []string{s}}, nil
+	default:
+		return HeaderRewriteEntry{}, fmt.Errorf("header %q value must be a scalar, list, or null", name)
+	}
 }
 
 // LoadConfig reads, defaults, and validates a YAML config file.
@@ -84,6 +255,23 @@ func (c *Config) applyDefaultsAndValidate() error {
 		}
 	}
 	c.APIKeys = cleanedKeys
+
+	cleanedOCHeaders := make([]string, 0, len(c.OpencodeHeaders))
+	for _, h := range c.OpencodeHeaders {
+		if trimmed := strings.TrimSpace(h); trimmed != "" {
+			cleanedOCHeaders = append(cleanedOCHeaders, trimmed)
+		}
+	}
+	c.OpencodeHeaders = cleanedOCHeaders
+
+	for i, tool := range c.ReqBody.Tools {
+		if tool == nil {
+			return fmt.Errorf("req_body.tools[%d] must not be null", i)
+		}
+		if extractToolFunctionName(tool) == "" {
+			return fmt.Errorf("req_body.tools[%d] missing function.name", i)
+		}
+	}
 
 	c.UserAgent = strings.TrimSpace(c.UserAgent)
 	if c.UserAgent == "" {
