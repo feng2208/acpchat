@@ -39,8 +39,8 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("ocproxy listening on http://%s -> %s (ua=%q, project=%s, session=%s, debug=%v)",
-			cfg.Listen, cfg.UpstreamURL, cfg.UserAgent, cfg.OpencodeProject, cfg.OpencodeSession, *debug)
+		log.Printf("ocproxy listening on http://%s -> %s (addr=%q, ua=%q, project=%s, session=%s, debug=%v)",
+			cfg.Listen, cfg.UpstreamURL, cfg.UpstreamAddress, cfg.UserAgent, cfg.OpencodeProject, cfg.OpencodeSession, *debug)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

@@ -44,7 +44,6 @@ func NewProxyServer(cfg *Config, debug bool) (*ProxyServer, error) {
 		KeepAlive: 30 * time.Second,
 	}
 	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     false, // Match opencode HTTP/1.1 ALPN.
 		DisableCompression:    true,  // Preserve Accept-Encoding and Content-Encoding verbatim.
 		MaxIdleConns:          64,
@@ -61,6 +60,7 @@ func NewProxyServer(cfg *Config, debug bool) (*ProxyServer, error) {
 		transport:   transport,
 		debug:       debug,
 	}
+	transport.DialContext = ps.dialContext
 	transport.DialTLSContext = ps.dialTLSWithFingerprint
 	return ps, nil
 }
@@ -90,8 +90,19 @@ func (ps *ProxyServer) Handler() http.Handler {
 	})
 }
 
+func (ps *ProxyServer) dialTarget(addr string) string {
+	if ps.cfg.UpstreamAddress != "" {
+		return ps.cfg.UpstreamAddress
+	}
+	return addr
+}
+
+func (ps *ProxyServer) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return ps.dialer.DialContext(ctx, network, ps.dialTarget(addr))
+}
+
 func (ps *ProxyServer) dialTLSWithFingerprint(ctx context.Context, network, addr string) (net.Conn, error) {
-	rawConn, err := ps.dialer.DialContext(ctx, network, addr)
+	rawConn, err := ps.dialer.DialContext(ctx, network, ps.dialTarget(addr))
 	if err != nil {
 		return nil, err
 	}

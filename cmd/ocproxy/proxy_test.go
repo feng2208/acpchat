@@ -37,6 +37,28 @@ func TestLoadConfigDefaultsAndValidation(t *testing.T) {
 			yaml:    `upstream_url: "ftp://example.com/v1/chat/completions"`,
 			wantErr: true,
 		},
+		{
+			name: "valid ipv4 upstream_address",
+			yaml: `upstream_url: "https://opencode.ai/zen/v1/chat/completions"
+upstream_address: "1.2.3.4:443"`,
+		},
+		{
+			name: "valid ipv6 upstream_address",
+			yaml: `upstream_url: "https://opencode.ai/zen/v1/chat/completions"
+upstream_address: "[::1]:443"`,
+		},
+		{
+			name: "upstream_address missing port",
+			yaml: `upstream_url: "https://opencode.ai/zen/v1/chat/completions"
+upstream_address: "1.2.3.4"`,
+			wantErr: true,
+		},
+		{
+			name: "upstream_address invalid port",
+			yaml: `upstream_url: "https://opencode.ai/zen/v1/chat/completions"
+upstream_address: "1.2.3.4:99999"`,
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -226,4 +248,56 @@ func assertEqual(t *testing.T, label, got, want string) {
 	if got != want {
 		t.Fatalf("%s = %q, want %q", label, got, want)
 	}
+}
+
+func TestProxyServerUsesUpstreamAddressPreservingSNIAndHost(t *testing.T) {
+	t.Parallel()
+
+	var (
+		gotSNI  string
+		gotHost string
+	)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			gotSNI = r.TLS.ServerName
+		}
+		gotHost = r.Host
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	cfg := &Config{
+		Listen:          "127.0.0.1:0",
+		UpstreamURL:     "https://opencode.example.com/zen/v1/chat/completions",
+		UpstreamAddress: upstream.Listener.Addr().String(),
+		UserAgent:       defaultUserAgent,
+		AcceptEncoding:  defaultAcceptEncoding,
+		OpencodeClient:  defaultOpencodeClient,
+		OpencodeProject: "0123456789abcdef",
+		OpencodeSession: "ses_fixed1234567890",
+	}
+	ps, err := NewProxyServer(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ps.Close()
+	// Test server cert only covers 127.0.0.1; verify SNI & Host explicitly below.
+	ps.transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}
+
+	ts := httptest.NewServer(ps.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request via upstream_address failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	assertEqual(t, "TLS SNI", gotSNI, "opencode.example.com")
+	assertEqual(t, "Host header", gotHost, "opencode.example.com")
 }

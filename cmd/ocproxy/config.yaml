@@ -4,6 +4,9 @@ listen: "127.0.0.1:8088"
 # Target OpenAI-compatible upstream endpoint (full URL)
 upstream_url: "https://opencode.ai/zen/v1/chat/completions"
 
+# Optional direct TCP address (<ip>:<port>) for connecting upstream while keeping upstream_url Host/SNI
+# upstream_address: "1.2.3.4:443"
+
 # Upstream Bearer token sent in Authorization header (leave empty to forward client's Authorization header)
 upstream_api_key: ""
 

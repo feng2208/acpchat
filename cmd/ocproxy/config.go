@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -22,6 +24,7 @@ const (
 type Config struct {
 	Listen          string   `yaml:"listen"`
 	UpstreamURL     string   `yaml:"upstream_url"`
+	UpstreamAddress string   `yaml:"upstream_address"`
 	UpstreamAPIKey  string   `yaml:"upstream_api_key"`
 	APIKeys         []string `yaml:"api_keys"`
 	UserAgent       string   `yaml:"user_agent"`
@@ -59,6 +62,18 @@ func (c *Config) applyDefaultsAndValidate() error {
 	parsed, err := url.Parse(c.UpstreamURL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return fmt.Errorf("invalid upstream_url %q (expected http:// or https:// URL)", c.UpstreamURL)
+	}
+
+	c.UpstreamAddress = strings.TrimSpace(c.UpstreamAddress)
+	if c.UpstreamAddress != "" {
+		host, portStr, err := net.SplitHostPort(c.UpstreamAddress)
+		if err != nil || strings.TrimSpace(host) == "" {
+			return fmt.Errorf("invalid upstream_address %q (expected <ip>:<port>)", c.UpstreamAddress)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("invalid upstream_address port in %q (expected 1-65535)", c.UpstreamAddress)
+		}
 	}
 
 	c.UpstreamAPIKey = strings.TrimSpace(c.UpstreamAPIKey)
