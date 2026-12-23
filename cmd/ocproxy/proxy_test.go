@@ -149,6 +149,9 @@ func TestProxyServerForwardsWithUTLSGzipHeadersAndAuth(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer sk-local")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Conversation-Id", "conv-alpha")
+	req.Header.Set("X-Session-Id", "client-session")
+	req.Header.Set("X-Opencode-Project", "client-project")
+	req.Header.Set("X-Opencode-Session", "ses_client")
 
 	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
 	resp, err := client.Do(req)
@@ -186,12 +189,8 @@ func TestProxyServerForwardsWithUTLSGzipHeadersAndAuth(t *testing.T) {
 	assertEqual(t, "X-Opencode-Client", gotHeaders.Get("X-Opencode-Client"), defaultOpencodeClient)
 	assertEqual(t, "X-Opencode-Project", gotHeaders.Get("X-Opencode-Project"), "0123456789abcdef")
 
-	sess := gotHeaders.Get("X-Opencode-Session")
-	if !strings.HasPrefix(sess, "ses_") || sess == cfg.OpencodeSession {
-		t.Fatalf("expected derived ses_ session from X-Conversation-Id, got %q", sess)
-	}
-	for _, h := range []string{"X-Opencode-Session-Id", "X-Session-Affinity", "X-Session-Id"} {
-		assertEqual(t, h, gotHeaders.Get(h), sess)
+	for _, h := range []string{"X-Opencode-Session", "X-Opencode-Session-Id", "X-Session-Affinity", "X-Session-Id"} {
+		assertEqual(t, h, gotHeaders.Get(h), cfg.OpencodeSession)
 	}
 
 	tp := gotHeaders.Get("Traceparent")

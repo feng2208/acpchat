@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -191,7 +189,7 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	sessionID := ps.resolveSessionID(r)
+	sessionID := ps.cfg.OpencodeSession
 	contentType := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if contentType == "" {
 		contentType = "application/json"
@@ -272,16 +270,6 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 			time.Since(start).Round(time.Millisecond),
 		)
 	}
-}
-
-func (ps *ProxyServer) resolveSessionID(r *http.Request) string {
-	for _, hdr := range []string{"X-Session-Id", "X-Conversation-Id"} {
-		if raw := strings.TrimSpace(r.Header.Get(hdr)); raw != "" {
-			sum := sha256.Sum256([]byte(raw))
-			return "ses_" + hex.EncodeToString(sum[:8])
-		}
-	}
-	return ps.cfg.OpencodeSession
 }
 
 func isSingleGzipEncoding(contentEncoding string) bool {
