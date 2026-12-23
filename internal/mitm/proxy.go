@@ -287,7 +287,7 @@ func (p *Proxy) handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, ta
 			Timestamp:      start,
 			Method:         r.Method,
 			URL:            fullURL,
-			RequestHeaders: RedactHeaders(r.Header),
+			RequestHeaders: RedactHeadersKeepAuth(r.Header),
 			IsWebSocket:    true,
 		}
 	}
@@ -414,7 +414,7 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 			Timestamp:      start,
 			Method:         r.Method,
 			URL:            fullURL,
-			RequestHeaders: RedactHeaders(r.Header),
+			RequestHeaders: RedactHeadersKeepAuth(r.Header),
 		}
 	}
 
@@ -539,7 +539,7 @@ func (p *Proxy) handleBlockedChatRequest(w http.ResponseWriter, r *http.Request,
 			Timestamp:            start,
 			Method:               r.Method,
 			URL:                  fullURL,
-			RequestHeaders:       RedactHeaders(r.Header),
+			RequestHeaders:       RedactHeadersKeepAuth(r.Header),
 			RequestBody:          reqBodyLog,
 			RequestBodyTruncated: reqTrunc,
 			StatusCode:           http.StatusOK,
@@ -568,7 +568,7 @@ func (p *Proxy) handlePassthrough(w http.ResponseWriter, r *http.Request, pt *Pa
 					Timestamp:      start,
 					Method:         r.Method,
 					URL:            fullURL,
-					RequestHeaders: RedactHeaders(outHeader),
+					RequestHeaders: RedactHeadersKeepAuth(outHeader),
 					RequestBody:    string(pt.ClientBody),
 					Duration:       time.Since(start),
 					Error:          err.Error(),
@@ -596,7 +596,7 @@ func (p *Proxy) handlePassthrough(w http.ResponseWriter, r *http.Request, pt *Pa
 			Timestamp:            start,
 			Method:               r.Method,
 			URL:                  fullURL,
-			RequestHeaders:       RedactHeaders(outHeader),
+			RequestHeaders:       RedactHeadersKeepAuth(outHeader),
 			RequestBody:          reqBodyLog,
 			RequestBodyTruncated: reqTrunc,
 		}

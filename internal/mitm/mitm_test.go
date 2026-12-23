@@ -171,7 +171,7 @@ func TestProxyHTTPSCapturePreservesAcceptEncoding(t *testing.T) {
 		t.Fatal("timed out waiting for MITM trace")
 	}
 
-	assertHeaderVal(t, tr.RequestHeaders, "Authorization", "Bearer [REDACTED]")
+	assertHeaderVal(t, tr.RequestHeaders, "Authorization", "Bearer sk-real-secret")
 	assertHeaderVal(t, tr.RequestHeaders, "Cookie", "[REDACTED]")
 	assertHeaderVal(t, tr.ResponseHeaders, "Set-Cookie", "[REDACTED]")
 	if len(tr.StrippedHeaders) != 0 {
@@ -1040,4 +1040,19 @@ func (w *syncResponseWriter) bodyString() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buf.String()
+}
+
+func TestRedactHeadersKeepAuth(t *testing.T) {
+	t.Parallel()
+	src := http.Header{}
+	src.Set("Authorization", "Bearer sk-visible-test")
+	src.Set("Proxy-Authorization", "Basic abc")
+	src.Set("Cookie", "session=secret")
+	src.Set("X-Api-Key", "secret-key")
+
+	got := RedactHeadersKeepAuth(src)
+	assertHeaderVal(t, got, "Authorization", "Bearer sk-visible-test")
+	assertHeaderVal(t, got, "Proxy-Authorization", "Basic [REDACTED]")
+	assertHeaderVal(t, got, "Cookie", "[REDACTED]")
+	assertHeaderVal(t, got, "X-Api-Key", "[REDACTED]")
 }

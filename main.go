@@ -22,7 +22,7 @@ import (
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to YAML configuration file")
 	debug := flag.Bool("debug", false, "print formatted 4-part request/agent/response traces to terminal")
-	debugMITM := flag.Bool("debug-mitm", false, "start loopback MITM proxy for agent subprocesses and print redacted /chat/completions HTTP traces")
+	debugMITM := flag.Bool("debug-mitm", false, "start loopback MITM proxy for agent subprocesses and print /chat/completions HTTP traces (keeps Authorization visible)")
 	dumpMITMDir := flag.String("dump-mitm-dir", "", "directory to save untruncated /chat/completions request bodies when -debug-mitm is enabled (defaults to data_dir)")
 	flag.Parse()
 

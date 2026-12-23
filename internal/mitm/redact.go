@@ -45,12 +45,22 @@ var sensitiveHeaderSuffixes = []string{
 
 // RedactHeaders returns a shallow-cloned http.Header with authentication and secret headers masked.
 func RedactHeaders(h http.Header) http.Header {
+	return redactHeaders(h, false)
+}
+
+// RedactHeadersKeepAuth masks sensitive headers like RedactHeaders while preserving Authorization verbatim.
+func RedactHeadersKeepAuth(h http.Header) http.Header {
+	return redactHeaders(h, true)
+}
+
+func redactHeaders(h http.Header, keepAuth bool) http.Header {
 	if len(h) == 0 {
 		return http.Header{}
 	}
 	out := make(http.Header, len(h))
 	for name, vals := range h {
-		if isSensitiveHeader(name) {
+		isAuth := strings.EqualFold(strings.TrimSpace(name), "authorization")
+		if isSensitiveHeader(name) && !(keepAuth && isAuth) {
 			masked := make([]string, len(vals))
 			for i, v := range vals {
 				masked[i] = maskHeaderValue(name, v)
