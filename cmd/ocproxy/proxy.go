@@ -7,14 +7,17 @@ import (
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -31,6 +34,8 @@ type ProxyServer struct {
 	dialer      *net.Dialer
 	transport   *http.Transport
 	debug       bool
+	debugMu     sync.Mutex
+	debugOut    io.Writer
 }
 
 // NewProxyServer builds a ProxyServer configured to mimic opencode 2.6.6 over HTTP/1.1 with uTLS.
@@ -59,6 +64,7 @@ func NewProxyServer(cfg *Config, debug bool) (*ProxyServer, error) {
 		dialer:      dialer,
 		transport:   transport,
 		debug:       debug,
+		debugOut:    os.Stdout,
 	}
 	transport.DialContext = ps.dialContext
 	transport.DialTLSContext = ps.dialTLSWithFingerprint
@@ -271,7 +277,20 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 	resp, err := ps.transport.RoundTrip(outReq)
 	if err != nil {
 		if ps.debug {
-			log.Printf("[ocproxy] POST %s failed (%s): %v", ps.upstreamURL.String(), time.Since(start).Round(time.Millisecond), err)
+			ps.emitDebugTrace(debugTrace{
+				Timestamp:       start,
+				Duration:        time.Since(start),
+				Rewritten:       rewritten,
+				Err:             fmt.Sprintf("upstream roundtrip: %v", err),
+				ClientMethod:    r.Method,
+				ClientURI:       r.URL.RequestURI(),
+				ClientHeaders:   r.Header,
+				ClientBody:      rawBody,
+				UpstreamMethod:  outReq.Method,
+				UpstreamURL:     ps.upstreamURL.String(),
+				UpstreamHeaders: outReq.Header,
+				UpstreamBody:    sendBody,
+			})
 		}
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("upstream roundtrip: %v", err), "server_error", "upstream_error")
 		return
@@ -283,12 +302,23 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 32*1024)
-	var totalBytes int64
+	var (
+		respBuf  limitedDebugBuffer
+		traceErr string
+	)
+	if ps.debug {
+		respBuf.max = defaultMaxDebugBodyBytes
+	}
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
-			totalBytes += int64(n)
+			if ps.debug {
+				respBuf.Write(buf[:n])
+			}
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				if ps.debug {
+					traceErr = fmt.Sprintf("write response to client: %v", writeErr)
+				}
 				break
 			}
 			if flusher != nil {
@@ -296,35 +326,38 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 			}
 		}
 		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) && ps.debug {
+				traceErr = fmt.Sprintf("read upstream response: %v", readErr)
+			}
 			break
 		}
 	}
 
 	if ps.debug {
-		log.Printf("[ocproxy] POST %s -> %d (req=%dB enc=%q rewritten=%v, resp=%dB enc=%q, session=%s, took=%s)",
-			ps.upstreamURL.String(),
-			resp.StatusCode,
-			len(sendBody),
-			outReq.Header.Get("Content-Encoding"),
-			rewritten,
-			totalBytes,
-			resp.Header.Get("Content-Encoding"),
-			sessionID,
-			time.Since(start).Round(time.Millisecond),
-		)
+		ps.emitDebugTrace(debugTrace{
+			Timestamp:         start,
+			Duration:          time.Since(start),
+			Rewritten:         rewritten,
+			Err:               traceErr,
+			ClientMethod:      r.Method,
+			ClientURI:         r.URL.RequestURI(),
+			ClientHeaders:     r.Header,
+			ClientBody:        rawBody,
+			UpstreamMethod:    outReq.Method,
+			UpstreamURL:       ps.upstreamURL.String(),
+			UpstreamHeaders:   outReq.Header,
+			UpstreamBody:      sendBody,
+			RespStatus:        resp.Status,
+			RespStatusCode:    resp.StatusCode,
+			RespHeaders:       resp.Header,
+			RespBody:          respBuf.buf.Bytes(),
+			RespBodyTruncated: respBuf.truncated,
+		})
 	}
 }
 
 func isSingleGzipEncoding(contentEncoding string) bool {
-	parts := strings.Split(contentEncoding, ",")
-	var encs []string
-	for _, p := range parts {
-		enc := strings.ToLower(strings.TrimSpace(p))
-		if enc == "" || enc == "identity" {
-			continue
-		}
-		encs = append(encs, enc)
-	}
+	encs := parseEncodings(contentEncoding)
 	return len(encs) == 1 && (encs[0] == "gzip" || encs[0] == "x-gzip")
 }
 

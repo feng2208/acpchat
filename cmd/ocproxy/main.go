@@ -14,7 +14,7 @@ import (
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to ocproxy YAML configuration file")
-	debug := flag.Bool("debug", false, "log request status, sizes, and timings")
+	debug := flag.Bool("debug", false, "print client request, upstream request, and upstream response traces")
 	flag.Parse()
 
 	cfg, err := LoadConfig(*configPath)
