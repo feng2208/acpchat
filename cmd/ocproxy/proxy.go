@@ -274,12 +274,17 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 	}
 	outReq.Header.Set("Content-Length", strconv.Itoa(len(sendBody)))
 
+	var model string
+	if !ps.debug {
+		model = extractRequestModel(sendBody, outReq.Header.Get("Content-Encoding"))
+	}
 	resp, err := ps.transport.RoundTrip(outReq)
 	if err != nil {
+		dur := time.Since(start).Round(time.Millisecond)
 		if ps.debug {
 			ps.emitDebugTrace(debugTrace{
 				Timestamp:       start,
-				Duration:        time.Since(start),
+				Duration:        dur,
 				Rewritten:       rewritten,
 				Err:             fmt.Sprintf("upstream roundtrip: %v", err),
 				ClientMethod:    r.Method,
@@ -291,6 +296,9 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 				UpstreamHeaders: outReq.Header,
 				UpstreamBody:    sendBody,
 			})
+		} else {
+			log.Printf("[ocproxy] %s %s %s model=%q status=502 rewritten=%v req=%dB dur=%s err=%v",
+				r.RemoteAddr, r.Method, r.URL.RequestURI(), model, rewritten, len(rawBody), dur, err)
 		}
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("upstream roundtrip: %v", err), "server_error", "upstream_error")
 		return
@@ -303,8 +311,9 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 32*1024)
 	var (
-		respBuf  limitedDebugBuffer
-		traceErr string
+		respBuf   limitedDebugBuffer
+		respBytes int64
+		traceErr  string
 	)
 	if ps.debug {
 		respBuf.max = defaultMaxDebugBodyBytes
@@ -312,6 +321,7 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			respBytes += int64(n)
 			if ps.debug {
 				respBuf.Write(buf[:n])
 			}
@@ -333,10 +343,11 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
+	dur := time.Since(start).Round(time.Millisecond)
 	if ps.debug {
 		ps.emitDebugTrace(debugTrace{
 			Timestamp:         start,
-			Duration:          time.Since(start),
+			Duration:          dur,
 			Rewritten:         rewritten,
 			Err:               traceErr,
 			ClientMethod:      r.Method,
@@ -353,7 +364,28 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 			RespBody:          respBuf.buf.Bytes(),
 			RespBodyTruncated: respBuf.truncated,
 		})
+	} else {
+		log.Printf("[ocproxy] %s %s %s model=%q status=%d rewritten=%v req=%dB resp=%dB dur=%s",
+			r.RemoteAddr, r.Method, r.URL.RequestURI(), model, resp.StatusCode, rewritten, len(rawBody), respBytes, dur)
 	}
+}
+
+func extractRequestModel(body []byte, contentEncoding string) string {
+	plain := body
+	if isSingleGzipEncoding(contentEncoding) {
+		decoded, err := decompressGzip(body, maxRequestBodyBytes)
+		if err != nil {
+			return ""
+		}
+		plain = decoded
+	}
+	var meta struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(plain, &meta); err != nil {
+		return ""
+	}
+	return meta.Model
 }
 
 func isSingleGzipEncoding(contentEncoding string) bool {
