@@ -1,14 +1,14 @@
 # Standalone OpenCode TLS-fingerprint /v1/chat/completions proxy configuration
-listen: "127.0.0.1:8088"
+listen: "0.0.0.0:8088"
 
 # Target OpenAI-compatible upstream endpoint (full URL)
-upstream_url: "https://opencode.ai/zen/v1/chat/completions"
+upstream_url: "https://opencode.ai/inference/openai/v1/chat/completions"
 
 # Optional direct TCP address (<ip>:<port>) for connecting upstream while keeping upstream_url Host/SNI
-# upstream_address: "1.2.3.4:443"
+upstream_address: ""
 
 # Upstream Bearer token sent in Authorization header (leave empty to forward client's Authorization header)
-upstream_api_key: ""
+upstream_api_key: "public"
 
 # Optional local API keys required from clients calling ocproxy (empty disables local auth)
 api_keys: []
@@ -19,25 +19,28 @@ accept_encoding: "gzip, deflate, br, zstd"
 opencode_client: "acp"
 
 # Optional fixed 16-hex project id and ses_* session id (auto-generated at startup when empty)
-opencode_project: ""
-opencode_session: ""
+opencode_project: "93b33832757..." # openssl rand -hex 20
+opencode_session: "ses_d5f8..."
 
 # Rewrite rules below are ONLY applied when ALL headers listed in opencode_headers are absent from the client request.
-# opencode_headers:
-#   - "X-Opencode-Client"
-#   - "X-Opencode-Session"
-#
-# system_msg: "you are good ai."
-#
-# req_body:
-#   tools:
-#     - type: function
-#       function:
-#         name: read
-#   config:
-#     - max_completion_tokens: 32000
-#     - temperature: "" # null or "" deletes the field; 0 and false are preserved
-#
+opencode_headers:
+  - "X-Opencode-Client"
+  - "X-Opencode-Session"
+
+system_msg: "Here is some useful information about the environment you are running in:\n\u003cenv\u003e\n  Working directory: \n Is directory a git repo: \n Platform: \n\u003c/env\u003e"
+
+req_body:
+  tools:
+    - type: function
+      function:
+        name: read
+  config:
+    - max_completion_tokens: 32000
+    - stream: true
+    - stream_options:
+        include_usage: true
+#   - temperature: "" # null or "" deletes the field; 0 and false are preserved
+
 # req_headers:
 #   - "Connection": ["keep-alive"]
 #   - "X-Custom-Header": "" # null, "", or [] deletes the header
