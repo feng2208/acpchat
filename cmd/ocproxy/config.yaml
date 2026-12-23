@@ -1,0 +1,20 @@
+# Standalone OpenCode TLS-fingerprint /v1/chat/completions proxy configuration
+listen: "127.0.0.1:8088"
+
+# Target OpenAI-compatible upstream endpoint (full URL)
+upstream_url: "https://opencode.ai/zen/v1/chat/completions"
+
+# Upstream Bearer token sent in Authorization header (leave empty to forward client's Authorization header)
+upstream_api_key: ""
+
+# Optional local API keys required from clients calling ocproxy (empty disables local auth)
+api_keys: []
+
+# Request headers matching captured opencode 2.6.6 traffic
+user_agent: "opencode/latest/2.6.6/acp"
+accept_encoding: "gzip, deflate, br, zstd"
+opencode_client: "acp"
+
+# Optional fixed 16-hex project id and ses_* session id (auto-generated at startup when empty)
+opencode_project: ""
+opencode_session: ""

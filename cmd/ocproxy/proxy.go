@@ -1,0 +1,369 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	utls "github.com/refraction-networking/utls"
+
+	"acpchat/internal/mitm"
+)
+
+const maxRequestBodyBytes = 64 << 20 // 64 MiB
+
+// ProxyServer forwards /v1/chat/completions to the configured upstream using opencode's TLS fingerprint and headers.
+type ProxyServer struct {
+	cfg         *Config
+	upstreamURL *url.URL
+	dialer      *net.Dialer
+	transport   *http.Transport
+	debug       bool
+}
+
+// NewProxyServer builds a ProxyServer configured to mimic opencode 2.6.6 over HTTP/1.1 with uTLS.
+func NewProxyServer(cfg *Config, debug bool) (*ProxyServer, error) {
+	parsed, err := url.Parse(cfg.UpstreamURL)
+	if err != nil || parsed.Host == "" {
+		return nil, fmt.Errorf("invalid upstream_url %q", cfg.UpstreamURL)
+	}
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     false, // Match opencode HTTP/1.1 ALPN.
+		DisableCompression:    true,  // Preserve Accept-Encoding and Content-Encoding verbatim.
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 120 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+	ps := &ProxyServer{
+		cfg:         cfg,
+		upstreamURL: parsed,
+		dialer:      dialer,
+		transport:   transport,
+		debug:       debug,
+	}
+	transport.DialTLSContext = ps.dialTLSWithFingerprint
+	return ps, nil
+}
+
+// Close releases idle upstream connections.
+func (ps *ProxyServer) Close() {
+	ps.transport.CloseIdleConnections()
+}
+
+// Handler returns the HTTP handler serving /healthz and /v1/chat/completions.
+func (ps *ProxyServer) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("/v1/chat/completions", ps.withAuth(ps.handleChatCompletions))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-Encoding, X-Conversation-Id, X-Session-Id")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (ps *ProxyServer) dialTLSWithFingerprint(ctx context.Context, network, addr string) (net.Conn, error) {
+	rawConn, err := ps.dialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		rootCAs      *x509.CertPool
+		insecureSkip bool
+	)
+	if ps.transport.TLSClientConfig != nil {
+		rootCAs = ps.transport.TLSClientConfig.RootCAs
+		insecureSkip = ps.transport.TLSClientConfig.InsecureSkipVerify
+	}
+
+	host := addr
+	if h, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+		host = h
+	}
+	ucfg := &utls.Config{
+		ServerName:         host,
+		RootCAs:            rootCAs,
+		InsecureSkipVerify: insecureSkip,
+		MinVersion:         utls.VersionTLS12,
+		NextProtos:         []string{"http/1.1"},
+	}
+
+	uconn := utls.UClient(rawConn, ucfg, utls.HelloCustom)
+	if err := uconn.ApplyPreset(mitm.NewOpencodeClientHelloSpec()); err != nil {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("apply utls preset: %w", err)
+	}
+	if err := uconn.HandshakeContext(ctx); err != nil {
+		_ = rawConn.Close()
+		return nil, err
+	}
+	return uconn, nil
+}
+
+func (ps *ProxyServer) withAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if len(ps.cfg.APIKeys) > 0 {
+			tok, ok := parseBearerToken(r.Header.Get("Authorization"))
+			if !ok || !ps.validAPIKey(tok) {
+				writeError(w, http.StatusUnauthorized, "Invalid API key", "authentication_error", "invalid_api_key")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (ps *ProxyServer) validAPIKey(token string) bool {
+	for _, k := range ps.cfg.APIKeys {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(k)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	start := time.Now()
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read request body", "invalid_request_error", "invalid_body")
+		return
+	}
+	if len(rawBody) > maxRequestBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large", "invalid_request_error", "body_too_large")
+		return
+	}
+
+	sendBody := rawBody
+	if !isSingleGzipEncoding(r.Header.Get("Content-Encoding")) {
+		compressed, gzErr := compressGzip(rawBody)
+		if gzErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to compress request body", "server_error", "gzip_error")
+			return
+		}
+		sendBody = compressed
+	}
+
+	traceID, err := randomHex(16)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate trace id", "server_error", "rand_error")
+		return
+	}
+	spanID, err := randomHex(8)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate span id", "server_error", "rand_error")
+		return
+	}
+
+	sessionID := ps.resolveSessionID(r)
+	contentType := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if contentType == "" {
+		contentType = "application/json"
+	}
+
+	outReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, ps.upstreamURL.String(), bytes.NewReader(sendBody))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to build upstream request", "server_error", "request_build_error")
+		return
+	}
+	outReq.Host = ps.upstreamURL.Host
+	outReq.ContentLength = int64(len(sendBody))
+	outReq.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(sendBody)), nil
+	}
+
+	outReq.Header.Set("Accept", "*/*")
+	outReq.Header.Set("Accept-Encoding", ps.cfg.AcceptEncoding)
+	outReq.Header.Set("Content-Type", contentType)
+	outReq.Header.Set("Content-Encoding", "gzip")
+	outReq.Header.Set("Content-Length", strconv.Itoa(len(sendBody)))
+	outReq.Header.Set("User-Agent", ps.cfg.UserAgent)
+	outReq.Header.Set("X-Opencode-Client", ps.cfg.OpencodeClient)
+	outReq.Header.Set("X-Opencode-Project", ps.cfg.OpencodeProject)
+	outReq.Header.Set("X-Opencode-Session", sessionID)
+	outReq.Header.Set("X-Opencode-Session-Id", sessionID)
+	outReq.Header.Set("X-Session-Affinity", sessionID)
+	outReq.Header.Set("X-Session-Id", sessionID)
+	outReq.Header.Set("Traceparent", fmt.Sprintf("00-%s-%s-01", traceID, spanID))
+	outReq.Header.Set("B3", fmt.Sprintf("%s-%s-1", traceID, spanID))
+
+	if ps.cfg.UpstreamAPIKey != "" {
+		outReq.Header.Set("Authorization", "Bearer "+ps.cfg.UpstreamAPIKey)
+	} else if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		outReq.Header.Set("Authorization", auth)
+	}
+
+	resp, err := ps.transport.RoundTrip(outReq)
+	if err != nil {
+		if ps.debug {
+			log.Printf("[ocproxy] POST %s failed (%s): %v", ps.upstreamURL.String(), time.Since(start).Round(time.Millisecond), err)
+		}
+		writeError(w, http.StatusBadGateway, fmt.Sprintf("upstream roundtrip: %v", err), "server_error", "upstream_error")
+		return
+	}
+	defer resp.Body.Close()
+
+	copyResponseHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 32*1024)
+	var totalBytes int64
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			totalBytes += int64(n)
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				break
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+
+	if ps.debug {
+		log.Printf("[ocproxy] POST %s -> %d (req=%dB gzip, resp=%dB enc=%q, session=%s, took=%s)",
+			ps.upstreamURL.String(),
+			resp.StatusCode,
+			len(sendBody),
+			totalBytes,
+			resp.Header.Get("Content-Encoding"),
+			sessionID,
+			time.Since(start).Round(time.Millisecond),
+		)
+	}
+}
+
+func (ps *ProxyServer) resolveSessionID(r *http.Request) string {
+	for _, hdr := range []string{"X-Session-Id", "X-Conversation-Id"} {
+		if raw := strings.TrimSpace(r.Header.Get(hdr)); raw != "" {
+			sum := sha256.Sum256([]byte(raw))
+			return "ses_" + hex.EncodeToString(sum[:8])
+		}
+	}
+	return ps.cfg.OpencodeSession
+}
+
+func isSingleGzipEncoding(contentEncoding string) bool {
+	parts := strings.Split(contentEncoding, ",")
+	var encs []string
+	for _, p := range parts {
+		enc := strings.ToLower(strings.TrimSpace(p))
+		if enc == "" || enc == "identity" {
+			continue
+		}
+		encs = append(encs, enc)
+	}
+	return len(encs) == 1 && (encs[0] == "gzip" || encs[0] == "x-gzip")
+}
+
+func compressGzip(data []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(data); err != nil {
+		_ = gw.Close()
+		return nil, err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+var hopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+func copyResponseHeaders(dst, src http.Header) {
+	cleaned := src.Clone()
+	for _, connVal := range cleaned.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			if name := strings.TrimSpace(tok); name != "" {
+				cleaned.Del(name)
+			}
+		}
+	}
+	for _, h := range hopByHopHeaders {
+		cleaned.Del(h)
+	}
+	for k, vals := range cleaned {
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func parseBearerToken(header string) (string, bool) {
+	header = strings.TrimSpace(header)
+	if len(header) < len("Bearer ") || !strings.EqualFold(header[:len("Bearer ")], "Bearer ") {
+		return "", false
+	}
+	tok := strings.TrimSpace(header[len("Bearer "):])
+	return tok, tok != ""
+}
+
+func writeError(w http.ResponseWriter, status int, msg, errType, code string) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]any{
+			"message": msg,
+			"type":    errType,
+			"code":    code,
+		},
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
