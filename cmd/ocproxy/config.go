@@ -29,21 +29,35 @@ const (
 
 // Config holds runtime settings for ocproxy.
 type Config struct {
-	Listen               string            `yaml:"listen"`
-	UpstreamURL          string            `yaml:"upstream_url"`
-	UpstreamURLResponses string            `yaml:"upstream_url_responses"`
-	UpstreamAddress      string            `yaml:"upstream_address"`
-	UpstreamAPIKey       string            `yaml:"upstream_api_key"`
-	APIKeys              []string          `yaml:"api_keys"`
-	UserAgent            string            `yaml:"user_agent"`
-	AcceptEncoding       string            `yaml:"accept_encoding"`
-	OpencodeClient       string            `yaml:"opencode_client"`
-	OpencodeProject      string            `yaml:"opencode_project"`
-	OpencodeSession      string            `yaml:"opencode_session"`
-	OpencodeHeaders      []string          `yaml:"opencode_headers"`
-	SystemMsg            string            `yaml:"system_msg"`
-	ReqBody              ReqBodyRewrite    `yaml:"req_body"`
-	ReqHeaders           HeaderRewriteList `yaml:"req_headers"`
+	Listen               string           `yaml:"listen"`
+	UpstreamURL          string           `yaml:"upstream_url"`
+	UpstreamURLResponses string           `yaml:"upstream_url_responses"`
+	UpstreamAddress      string           `yaml:"upstream_address"`
+	UpstreamAPIKey       string           `yaml:"upstream_api_key"`
+	APIKeys              []string         `yaml:"api_keys"`
+	UserAgent            string           `yaml:"user_agent"`
+	AcceptEncoding       string           `yaml:"accept_encoding"`
+	OpencodeClient       string           `yaml:"opencode_client"`
+	OpencodeProject      string           `yaml:"opencode_project"`
+	OpencodeSession      string           `yaml:"opencode_session"`
+	OpencodeHeaders      []string         `yaml:"opencode_headers"`
+	ChatCompletions      EndpointRewrite  `yaml:"chat_completions"`
+	Responses            ResponsesRewrite `yaml:"responses"`
+}
+
+// EndpointRewrite configures request mutations applied to non-opencode client requests.
+type EndpointRewrite struct {
+	SystemMsg  string            `yaml:"system_msg"`
+	ReqBody    ReqBodyRewrite    `yaml:"req_body"`
+	ReqHeaders HeaderRewriteList `yaml:"req_headers"`
+}
+
+// ResponsesRewrite configures request mutations applied to non-opencode /v1/responses requests.
+type ResponsesRewrite struct {
+	SystemMsg      string            `yaml:"system_msg"`
+	PromptCacheKey string            `yaml:"prompt_cache_key"`
+	ReqBody        ReqBodyRewrite    `yaml:"req_body"`
+	ReqHeaders     HeaderRewriteList `yaml:"req_headers"`
 }
 
 // ReqBodyRewrite configures JSON body mutations applied to non-opencode client requests.
@@ -277,12 +291,20 @@ func (c *Config) applyDefaultsAndValidate() error {
 	}
 	c.OpencodeHeaders = cleanedOCHeaders
 
-	for i, tool := range c.ReqBody.Tools {
+	for i, tool := range c.ChatCompletions.ReqBody.Tools {
 		if tool == nil {
-			return fmt.Errorf("req_body.tools[%d] must not be null", i)
+			return fmt.Errorf("chat_completions.req_body.tools[%d] must not be null", i)
 		}
 		if extractToolFunctionName(tool) == "" {
-			return fmt.Errorf("req_body.tools[%d] missing function.name", i)
+			return fmt.Errorf("chat_completions.req_body.tools[%d] missing function.name", i)
+		}
+	}
+	for i, tool := range c.Responses.ReqBody.Tools {
+		if tool == nil {
+			return fmt.Errorf("responses.req_body.tools[%d] must not be null", i)
+		}
+		if extractResponsesToolName(tool) == "" {
+			return fmt.Errorf("responses.req_body.tools[%d] missing name", i)
 		}
 	}
 
@@ -314,6 +336,10 @@ func (c *Config) applyDefaultsAndValidate() error {
 			return fmt.Errorf("generate opencode_session: %w", err)
 		}
 		c.OpencodeSession = id
+	}
+	c.Responses.PromptCacheKey = strings.TrimSpace(c.Responses.PromptCacheKey)
+	if c.Responses.PromptCacheKey == "" {
+		c.Responses.PromptCacheKey = c.OpencodeSession
 	}
 	return nil
 }

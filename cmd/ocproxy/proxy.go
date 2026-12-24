@@ -199,10 +199,10 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 	sendBody := rawBody
 	bodyIsGzip := isSingleGzipEncoding(r.Header.Get("Content-Encoding"))
 	rewritten := false
-	if shouldRewrite && hasAnyBodyRewrite(ps.cfg) {
-		nextBody, nextGzip, changed, rwErr := rewriteRequestBody(rawBody, r.Header.Get("Content-Encoding"), ps.cfg)
+	if shouldRewrite && hasAnyChatBodyRewrite(ps.cfg.ChatCompletions) {
+		nextBody, nextGzip, changed, rwErr := rewriteChatRequestBody(rawBody, r.Header.Get("Content-Encoding"), ps.cfg.ChatCompletions)
 		if rwErr != nil && ps.debug {
-			log.Printf("[ocproxy] body rewrite skipped: %v", rwErr)
+			log.Printf("[ocproxy] chat body rewrite skipped: %v", rwErr)
 		} else if changed {
 			sendBody = nextBody
 			bodyIsGzip = nextGzip
@@ -215,15 +215,20 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 		contentType = "application/json"
 	}
 
+	var headerRewrites HeaderRewriteList
+	if shouldRewrite {
+		headerRewrites = ps.cfg.ChatCompletions.ReqHeaders
+	}
+
 	ps.forwardUpstream(w, r, upstreamForwardParams{
-		start:              start,
-		targetURL:          ps.upstreamURL,
-		rawBody:            rawBody,
-		sendBody:           sendBody,
-		bodyIsGzip:         bodyIsGzip,
-		contentType:        contentType,
-		rewritten:          rewritten,
-		allowHeaderRewrite: shouldRewrite && len(ps.cfg.ReqHeaders) > 0,
+		start:          start,
+		targetURL:      ps.upstreamURL,
+		rawBody:        rawBody,
+		sendBody:       sendBody,
+		bodyIsGzip:     bodyIsGzip,
+		contentType:    contentType,
+		rewritten:      rewritten,
+		headerRewrites: headerRewrites,
 	})
 }
 
@@ -242,27 +247,49 @@ func (ps *ProxyServer) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	shouldRewrite := !hasAnyOpencodeHeader(r.Header, ps.cfg.OpencodeHeaders)
+	sendBody := rawBody
+	bodyIsGzip := hasGzipMagic(rawBody)
+	rewritten := false
+	if shouldRewrite && hasAnyResponsesBodyRewrite(ps.cfg.Responses) {
+		nextBody, nextGzip, changed, rwErr := rewriteResponsesRequestBody(rawBody, ps.cfg.Responses)
+		if rwErr != nil && ps.debug {
+			log.Printf("[ocproxy] responses body rewrite skipped: %v", rwErr)
+		} else if changed {
+			sendBody = nextBody
+			bodyIsGzip = nextGzip
+			rewritten = true
+		}
+	}
+
+	var headerRewrites HeaderRewriteList
+	if shouldRewrite {
+		headerRewrites = ps.cfg.Responses.ReqHeaders
+	}
+
 	ps.forwardUpstream(w, r, upstreamForwardParams{
-		start:        start,
-		targetURL:    ps.responsesURL,
-		rawBody:      rawBody,
-		sendBody:     rawBody,
-		bodyIsGzip:   hasGzipMagic(rawBody),
-		contentType:  "application/json",
-		setKeepAlive: true,
+		start:          start,
+		targetURL:      ps.responsesURL,
+		rawBody:        rawBody,
+		sendBody:       sendBody,
+		bodyIsGzip:     bodyIsGzip,
+		contentType:    "application/json",
+		rewritten:      rewritten,
+		setKeepAlive:   true,
+		headerRewrites: headerRewrites,
 	})
 }
 
 type upstreamForwardParams struct {
-	start              time.Time
-	targetURL          *url.URL
-	rawBody            []byte
-	sendBody           []byte
-	bodyIsGzip         bool
-	contentType        string
-	rewritten          bool
-	setKeepAlive       bool
-	allowHeaderRewrite bool
+	start          time.Time
+	targetURL      *url.URL
+	rawBody        []byte
+	sendBody       []byte
+	bodyIsGzip     bool
+	contentType    string
+	rewritten      bool
+	setKeepAlive   bool
+	headerRewrites HeaderRewriteList
 }
 
 func readClientRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
@@ -322,8 +349,8 @@ func (ps *ProxyServer) forwardUpstream(w http.ResponseWriter, r *http.Request, p
 		outReq.Header.Set("Authorization", "Bearer "+ps.cfg.UpstreamAPIKey)
 	}
 
-	if p.allowHeaderRewrite {
-		applyHeaderRewrites(outReq.Header, ps.cfg.ReqHeaders)
+	if len(p.headerRewrites) > 0 {
+		applyHeaderRewrites(outReq.Header, p.headerRewrites)
 	}
 
 	sendBody := p.sendBody

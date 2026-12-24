@@ -49,7 +49,7 @@ func TestProxyServerDebugLogsAllThreeSections(t *testing.T) {
 		OpencodeProject: "0123456789abcdef",
 		OpencodeSession: "ses_fixed1234567890",
 		OpencodeHeaders: []string{"X-Opencode-Client"},
-		SystemMsg:       "sys-injected",
+		ChatCompletions: EndpointRewrite{SystemMsg: "sys-injected"},
 	}
 
 	upPool := x509.NewCertPool()

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -55,9 +56,103 @@ func TestResponsesUnconfiguredReturns404(t *testing.T) {
 	}
 }
 
-func TestResponsesForwardsExactHeadersAndSkipsRewrite(t *testing.T) {
+func TestRewriteResponsesRequestBody(t *testing.T) {
 	t.Parallel()
-	const wantReqBody = `{"model":"gpt-5","input":"hello responses"}`
+	rw := ResponsesRewrite{
+		SystemMsg:      "dev env info",
+		PromptCacheKey: "ses_override",
+		ReqBody: ReqBodyRewrite{
+			Tools: []map[string]any{
+				{"type": "function", "name": "read"},
+				{"type": "function", "name": "bash"},
+			},
+			Config: KeyValueList{
+				{Key: "store", Value: false},
+				{Key: "temperature", Delete: true},
+				{Key: "prompt_cache_key", Value: "from-config"},
+			},
+		},
+	}
+
+	cases := []struct {
+		name      string
+		input     string
+		wantInput []map[string]any
+		wantTools []string
+	}{
+		{
+			name:  "prepends developer message to array input and deduplicates tools",
+			input: `{"model":"gpt-5","prompt_cache_key":"from-client","temperature":0.7,"input":[{"type":"message","role":"user","content":"hi"}],"tools":[{"type":"function","name":"read"}]}`,
+			wantInput: []map[string]any{
+				{"type": "message", "role": "developer", "content": "dev env info"},
+				{"type": "message", "role": "user", "content": "hi"},
+			},
+			wantTools: []string{"read", "bash"},
+		},
+		{
+			name:  "converts string input to message array",
+			input: `{"model":"gpt-5","input":"hello world"}`,
+			wantInput: []map[string]any{
+				{"type": "message", "role": "developer", "content": "dev env info"},
+				{"type": "message", "role": "user", "content": "hello world"},
+			},
+			wantTools: []string{"read", "bash"},
+		},
+		{
+			name:  "creates input array when missing",
+			input: `{"model":"gpt-5"}`,
+			wantInput: []map[string]any{
+				{"type": "message", "role": "developer", "content": "dev env info"},
+			},
+			wantTools: []string{"read", "bash"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out, isGzip, changed, err := rewriteResponsesRequestBody([]byte(tc.input), rw)
+			if err != nil {
+				t.Fatalf("rewriteResponsesRequestBody failed: %v", err)
+			}
+			if isGzip || !changed {
+				t.Fatalf("unexpected flags: isGzip=%v changed=%v", isGzip, changed)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("unmarshal output: %v", err)
+			}
+			assertEqual(t, "prompt_cache_key", got["prompt_cache_key"].(string), "ses_override")
+			if got["store"] != false {
+				t.Fatalf("store = %v, want false", got["store"])
+			}
+			if _, exists := got["temperature"]; exists {
+				t.Fatalf("expected temperature deleted, got %v", got["temperature"])
+			}
+			gotInput := got["input"].([]any)
+			if len(gotInput) != len(tc.wantInput) {
+				t.Fatalf("len(input) = %d, want %d (%v)", len(gotInput), len(tc.wantInput), gotInput)
+			}
+			for i, wantMsg := range tc.wantInput {
+				gotMsg := gotInput[i].(map[string]any)
+				for k, v := range wantMsg {
+					assertEqual(t, k, gotMsg[k].(string), v.(string))
+				}
+			}
+			gotTools := got["tools"].([]any)
+			if len(gotTools) != len(tc.wantTools) {
+				t.Fatalf("len(tools) = %d, want %d", len(gotTools), len(tc.wantTools))
+			}
+			for i, wantName := range tc.wantTools {
+				assertEqual(t, "tool name", extractResponsesToolName(gotTools[i].(map[string]any)), wantName)
+			}
+		})
+	}
+}
+
+func TestResponsesRewritesOnlyWhenAllOpencodeHeadersAbsent(t *testing.T) {
+	t.Parallel()
+	const clientReqBody = `{"model":"gpt-5","prompt_cache_key":"client-key","input":[{"type":"message","role":"user","content":"hello responses"}]}`
 	const wantRespSSE = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"
 
 	var (
@@ -95,12 +190,16 @@ func TestResponsesForwardsExactHeadersAndSkipsRewrite(t *testing.T) {
 		OpencodeProject:      "3c45a4f74d0123456789abcdef0123456789abcd",
 		OpencodeSession:      "ses_d5a54bc49ffe42nzZ9dokhzucq",
 		OpencodeHeaders:      []string{"X-Opencode-Client", "X-Opencode-Session"},
-		SystemMsg:            "should not be injected",
-		ReqBody: ReqBodyRewrite{
-			Config: KeyValueList{{Key: "temperature", Value: 0.5}},
-		},
-		ReqHeaders: HeaderRewriteList{
-			{Name: "X-Injected-By-Rewrite", Values: []string{"nope"}},
+		Responses: ResponsesRewrite{
+			SystemMsg:      "Here is env",
+			PromptCacheKey: "ses_d5a54bc49ffe42nzZ9dokhzucq",
+			ReqBody: ReqBodyRewrite{
+				Tools:  []map[string]any{{"type": "function", "name": "read"}},
+				Config: KeyValueList{{Key: "store", Value: false}},
+			},
+			ReqHeaders: HeaderRewriteList{
+				{Name: "X-Injected-By-Rewrite", Values: []string{"yes"}},
+			},
 		},
 	}
 	ps, err := NewProxyServer(cfg, false)
@@ -112,14 +211,13 @@ func TestResponsesForwardsExactHeadersAndSkipsRewrite(t *testing.T) {
 	ts := httptest.NewServer(ps.Handler())
 	defer ts.Close()
 
-	// Send plain JSON with custom client headers that must all be ignored.
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/responses", strings.NewReader(wantReqBody))
+	// 1. Non-opencode client (all opencode_headers absent) -> rewrite applied, client headers ignored.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/responses", strings.NewReader(clientReqBody))
 	req.Header.Set("Authorization", "Bearer sk-client-should-not-forward")
 	req.Header.Set("Content-Type", "text/plain")
 	req.Header.Set("User-Agent", "custom-client/1.0")
 	req.Header.Set("X-Custom-Client", "drop-me")
 	req.Header.Set("X-Opencode-Project", "client-project-ignored")
-	req.Header.Set("X-Opencode-Session", "ses_client_ignored")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -132,9 +230,8 @@ func TestResponsesForwardsExactHeadersAndSkipsRewrite(t *testing.T) {
 		t.Fatalf("status = %d, want 200 (body=%q)", resp.StatusCode, respBody)
 	}
 	assertEqual(t, "response SSE", string(respBody), wantRespSSE)
-	assertEqual(t, "decoded request body", string(gotDecoded), wantReqBody)
 
-	// Verify exact expected headers.
+	// Verify exact expected headers plus responses.req_headers rewrite.
 	assertEqual(t, "Accept", gotHeaders.Get("Accept"), "*/*")
 	assertEqual(t, "Accept-Encoding", gotHeaders.Get("Accept-Encoding"), defaultAcceptEncoding)
 	assertEqual(t, "Authorization", gotHeaders.Get("Authorization"), "Bearer sk-upstream-resp")
@@ -149,29 +246,42 @@ func TestResponsesForwardsExactHeadersAndSkipsRewrite(t *testing.T) {
 		assertEqual(t, h, gotHeaders.Get(h), cfg.OpencodeSession)
 	}
 	assertEqual(t, "client custom header dropped", gotHeaders.Get("X-Custom-Client"), "")
-	assertEqual(t, "rewrite header skipped", gotHeaders.Get("X-Injected-By-Rewrite"), "")
+	assertEqual(t, "rewrite header applied", gotHeaders.Get("X-Injected-By-Rewrite"), "yes")
 
-	tpParts := strings.Split(gotHeaders.Get("Traceparent"), "-")
-	b3Parts := strings.Split(gotHeaders.Get("B3"), "-")
-	if len(tpParts) != 4 || len(b3Parts) != 3 || tpParts[1] != b3Parts[0] || tpParts[2] != b3Parts[1] {
-		t.Fatalf("traceparent/b3 mismatch: traceparent=%q b3=%q", gotHeaders.Get("Traceparent"), gotHeaders.Get("B3"))
+	var rewritten map[string]any
+	if err := json.Unmarshal(gotDecoded, &rewritten); err != nil {
+		t.Fatalf("unmarshal rewritten body: %v", err)
 	}
+	assertEqual(t, "prompt_cache_key overridden", rewritten["prompt_cache_key"].(string), cfg.OpencodeSession)
+	if rewritten["store"] != false {
+		t.Fatalf("expected store=false, got %v", rewritten["store"])
+	}
+	inputArr := rewritten["input"].([]any)
+	if len(inputArr) != 2 {
+		t.Fatalf("len(input) = %d, want 2", len(inputArr))
+	}
+	first := inputArr[0].(map[string]any)
+	assertEqual(t, "input[0].type", first["type"].(string), "message")
+	assertEqual(t, "input[0].role", first["role"].(string), "developer")
+	assertEqual(t, "input[0].content", first["content"].(string), "Here is env")
 
-	// Pre-gzipped body without Content-Encoding header must NOT be double-compressed.
-	preGzipped, err := compressGzip([]byte(wantReqBody))
+	// 2. Opencode client (at least one opencode_headers present) -> body & rewrite headers untouched.
+	preGzipped, err := compressGzip([]byte(clientReqBody))
 	if err != nil {
 		t.Fatal(err)
 	}
 	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/responses", bytes.NewReader(preGzipped))
+	req2.Header.Set("X-Opencode-Client", "acp")
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
-		t.Fatalf("pre-gzipped responses request failed: %v", err)
+		t.Fatalf("opencode responses request failed: %v", err)
 	}
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusOK {
-		t.Fatalf("pre-gzipped status = %d, want 200", resp2.StatusCode)
+		t.Fatalf("opencode status = %d, want 200", resp2.StatusCode)
 	}
-	assertEqual(t, "pre-gzipped decoded body", string(gotDecoded), wantReqBody)
+	assertEqual(t, "opencode body untouched", string(gotDecoded), clientReqBody)
+	assertEqual(t, "rewrite header skipped", gotHeaders.Get("X-Injected-By-Rewrite"), "")
 }
 
 func TestEmptyUpstreamAPIKeyNeverForwardsClientAuth(t *testing.T) {

@@ -19,27 +19,41 @@ func TestLoadConfigRewriteRules(t *testing.T) {
 
 	yamlCfg := `
 upstream_url: "https://opencode.ai/zen/v1/chat/completions"
+upstream_url_responses: "https://opencode.ai/inference/openai/v1/responses"
+opencode_session: "ses_d5a54bc49ffe42nzZ9dokhzucq"
 opencode_headers:
   - "X-Opencode-Client"
   - "X-Opencode-Session"
-system_msg: "you are good ai."
-req_body:
-  tools:
-    - type: function
-      function:
+chat_completions:
+  system_msg: "you are good ai."
+  req_body:
+    tools:
+      - type: function
+        function:
+          name: read
+    config:
+      - max_completion_tokens: 32000
+      - temperature: 0
+      - stream: false
+      - remove_empty: ""
+      - remove_null: null
+  req_headers:
+    - "Connection": ["keep-alive"]
+    - "X-Custom": "v1"
+    - "X-Remove-Empty": ""
+    - "X-Remove-List": []
+    - "X-Remove-Null": null
+responses:
+  system_msg: "responses dev msg"
+  prompt_cache_key: ""
+  req_body:
+    tools:
+      - type: function
         name: read
-  config:
-    - max_completion_tokens: 32000
-    - temperature: 0
-    - stream: false
-    - remove_empty: ""
-    - remove_null: null
-req_headers:
-  - "Connection": ["keep-alive"]
-  - "X-Custom": "v1"
-  - "X-Remove-Empty": ""
-  - "X-Remove-List": []
-  - "X-Remove-Null": null
+    config:
+      - store: false
+  req_headers:
+    - "X-Resp-Custom": "yes"
 `
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o644); err != nil {
@@ -52,26 +66,38 @@ req_headers:
 	if len(cfg.OpencodeHeaders) != 2 {
 		t.Fatalf("expected 2 opencode_headers, got %v", cfg.OpencodeHeaders)
 	}
-	if cfg.SystemMsg != "you are good ai." {
-		t.Fatalf("unexpected system_msg: %q", cfg.SystemMsg)
+	if cfg.ChatCompletions.SystemMsg != "you are good ai." {
+		t.Fatalf("unexpected chat system_msg: %q", cfg.ChatCompletions.SystemMsg)
 	}
-	if len(cfg.ReqBody.Config) != 5 {
-		t.Fatalf("expected 5 config entries, got %+v", cfg.ReqBody.Config)
+	if len(cfg.ChatCompletions.ReqBody.Config) != 5 {
+		t.Fatalf("expected 5 chat config entries, got %+v", cfg.ChatCompletions.ReqBody.Config)
 	}
-	if cfg.ReqBody.Config[1].Delete || cfg.ReqBody.Config[2].Delete {
-		t.Fatalf("0 and false must not be treated as delete: %+v", cfg.ReqBody.Config)
+	if cfg.ChatCompletions.ReqBody.Config[1].Delete || cfg.ChatCompletions.ReqBody.Config[2].Delete {
+		t.Fatalf("0 and false must not be treated as delete: %+v", cfg.ChatCompletions.ReqBody.Config)
 	}
-	if !cfg.ReqBody.Config[3].Delete || !cfg.ReqBody.Config[4].Delete {
-		t.Fatalf("empty string and null must be marked delete: %+v", cfg.ReqBody.Config)
+	if !cfg.ChatCompletions.ReqBody.Config[3].Delete || !cfg.ChatCompletions.ReqBody.Config[4].Delete {
+		t.Fatalf("empty string and null must be marked delete: %+v", cfg.ChatCompletions.ReqBody.Config)
 	}
-	if len(cfg.ReqHeaders) != 5 {
-		t.Fatalf("expected 5 req_headers, got %+v", cfg.ReqHeaders)
+	if len(cfg.ChatCompletions.ReqHeaders) != 5 {
+		t.Fatalf("expected 5 chat req_headers, got %+v", cfg.ChatCompletions.ReqHeaders)
 	}
-	if cfg.ReqHeaders[0].Delete || cfg.ReqHeaders[0].Values[0] != "keep-alive" {
-		t.Fatalf("unexpected Connection header entry: %+v", cfg.ReqHeaders[0])
+	if cfg.ChatCompletions.ReqHeaders[0].Delete || cfg.ChatCompletions.ReqHeaders[0].Values[0] != "keep-alive" {
+		t.Fatalf("unexpected Connection header entry: %+v", cfg.ChatCompletions.ReqHeaders[0])
 	}
-	if !cfg.ReqHeaders[2].Delete || !cfg.ReqHeaders[3].Delete || !cfg.ReqHeaders[4].Delete {
-		t.Fatalf("empty/list/null headers must be marked delete: %+v", cfg.ReqHeaders)
+	if !cfg.ChatCompletions.ReqHeaders[2].Delete || !cfg.ChatCompletions.ReqHeaders[3].Delete || !cfg.ChatCompletions.ReqHeaders[4].Delete {
+		t.Fatalf("empty/list/null headers must be marked delete: %+v", cfg.ChatCompletions.ReqHeaders)
+	}
+	if cfg.Responses.SystemMsg != "responses dev msg" {
+		t.Fatalf("unexpected responses system_msg: %q", cfg.Responses.SystemMsg)
+	}
+	if cfg.Responses.PromptCacheKey != cfg.OpencodeSession {
+		t.Fatalf("responses prompt_cache_key = %q, want opencode_session %q", cfg.Responses.PromptCacheKey, cfg.OpencodeSession)
+	}
+	if len(cfg.Responses.ReqBody.Tools) != 1 || extractResponsesToolName(cfg.Responses.ReqBody.Tools[0]) != "read" {
+		t.Fatalf("unexpected responses tools: %+v", cfg.Responses.ReqBody.Tools)
+	}
+	if len(cfg.Responses.ReqBody.Config) != 1 || len(cfg.Responses.ReqHeaders) != 1 {
+		t.Fatalf("unexpected responses config/headers: %+v %+v", cfg.Responses.ReqBody.Config, cfg.Responses.ReqHeaders)
 	}
 }
 
@@ -112,22 +138,24 @@ func TestProxyServerRewritesOnlyWhenAllOpencodeHeadersAbsent(t *testing.T) {
 		OpencodeProject: "0123456789abcdef",
 		OpencodeSession: "ses_fixed1234567890",
 		OpencodeHeaders: []string{"X-Opencode-Client", "X-Opencode-Session"},
-		SystemMsg:       "you are good ai.",
-		ReqBody: ReqBodyRewrite{
-			Tools: []map[string]any{
-				{"type": "function", "function": map[string]any{"name": "read"}},
-				{"type": "function", "function": map[string]any{"name": "bash"}},
+		ChatCompletions: EndpointRewrite{
+			SystemMsg: "you are good ai.",
+			ReqBody: ReqBodyRewrite{
+				Tools: []map[string]any{
+					{"type": "function", "function": map[string]any{"name": "read"}},
+					{"type": "function", "function": map[string]any{"name": "bash"}},
+				},
+				Config: KeyValueList{
+					{Key: "max_completion_tokens", Value: 32000},
+					{Key: "temperature", Delete: true},
+					{Key: "top_p", Value: 0},
+				},
 			},
-			Config: KeyValueList{
-				{Key: "max_completion_tokens", Value: 32000},
-				{Key: "temperature", Delete: true},
-				{Key: "top_p", Value: 0},
+			ReqHeaders: HeaderRewriteList{
+				{Name: "X-Custom", Values: []string{"added"}},
+				{Name: "X-Opencode-Client", Values: []string{"custom-client"}},
+				{Name: "Accept", Delete: true},
 			},
-		},
-		ReqHeaders: HeaderRewriteList{
-			{Name: "X-Custom", Values: []string{"added"}},
-			{Name: "X-Opencode-Client", Values: []string{"custom-client"}},
-			{Name: "Accept", Delete: true},
 		},
 	}
 
@@ -215,7 +243,7 @@ func TestProxyServerRewritesOnlyWhenAllOpencodeHeadersAbsent(t *testing.T) {
 
 	// Case 3: Deleting Content-Encoding via req_headers sends plaintext JSON.
 	cfgPlain := *cfg
-	cfgPlain.ReqHeaders = HeaderRewriteList{{Name: "Content-Encoding", Delete: true}}
+	cfgPlain.ChatCompletions.ReqHeaders = HeaderRewriteList{{Name: "Content-Encoding", Delete: true}}
 	psPlain, err := NewProxyServer(&cfgPlain, false)
 	if err != nil {
 		t.Fatal(err)

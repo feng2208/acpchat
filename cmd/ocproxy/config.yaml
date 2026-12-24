@@ -1,4 +1,4 @@
-# Standalone OpenCode TLS-fingerprint /v1/chat/completions proxy configuration
+# Standalone OpenCode TLS-fingerprint proxy configuration
 listen: "0.0.0.0:8088"
 
 # Target OpenAI-compatible upstream endpoint (full URL)
@@ -30,20 +30,30 @@ opencode_headers:
   - "X-Opencode-Client"
   - "X-Opencode-Session"
 
-system_msg: "Here is some useful information about the environment you are running in:\n\u003cenv\u003e\n  Working directory: \n Is directory a git repo: \n Platform: \n\u003c/env\u003e"
+chat_completions:
+  system_msg: "Here is some useful information about the environment you are running in:\n\u003cenv\u003e\n  Working directory: \n Is directory a git repo: \n Platform: \n\u003c/env\u003e"
+  req_body:
+    tools:
+      - type: function
+        function:
+          name: read
+    config:
+      - max_completion_tokens: 32000
+      - stream: true
+      - stream_options:
+          include_usage: true
+  #   - temperature: "" # null or "" deletes the field; 0 and false are preserved
+  req_headers: []
+  # - "Connection": ["keep-alive"]
+  # - "X-Custom-Header": "" # null, "", or [] deletes the header
 
-req_body:
-  tools:
-    - type: function
-      function:
-        name: read
-  config:
-    - max_completion_tokens: 32000
-    - stream: true
-    - stream_options:
-        include_usage: true
-#   - temperature: "" # null or "" deletes the field; 0 and false are preserved
-
-# req_headers:
-#   - "Connection": ["keep-alive"]
-#   - "X-Custom-Header": "" # null, "", or [] deletes the header
+responses:
+  system_msg: ""
+  prompt_cache_key: "" # defaults to opencode_session when empty; always overrides request body for non-opencode clients
+  req_body:
+    tools: []
+    # - type: function
+    #   name: read
+    config: []
+    # - store: false
+  req_headers: []
