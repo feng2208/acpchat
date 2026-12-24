@@ -82,8 +82,11 @@ upstream_address: "1.2.3.4:99999"`,
 			if cfg.Listen != defaultListen || cfg.UserAgent != defaultUserAgent || cfg.AcceptEncoding != defaultAcceptEncoding || cfg.OpencodeClient != defaultOpencodeClient {
 				t.Fatalf("unexpected defaults: %+v", cfg)
 			}
-			if len(cfg.OpencodeProject) != 16 || !strings.HasPrefix(cfg.OpencodeSession, "ses_") {
-				t.Fatalf("unexpected generated ids: project=%q session=%q", cfg.OpencodeProject, cfg.OpencodeSession)
+			if !isLowerHexLen(cfg.OpencodeProject, 40) {
+				t.Fatalf("unexpected generated opencode_project: %q (want 40 lowercase hex chars)", cfg.OpencodeProject)
+			}
+			if !strings.HasPrefix(cfg.OpencodeSession, "ses_") || !isAlnumLen(strings.TrimPrefix(cfg.OpencodeSession, "ses_"), 26) {
+				t.Fatalf("unexpected generated opencode_session: %q (want ses_ + 26 alphanumeric chars)", cfg.OpencodeSession)
 			}
 		})
 	}
@@ -300,4 +303,30 @@ func TestProxyServerUsesUpstreamAddressPreservingSNIAndHost(t *testing.T) {
 	}
 	assertEqual(t, "TLS SNI", gotSNI, "opencode.example.com")
 	assertEqual(t, "Host header", gotHost, "opencode.example.com")
+}
+
+func isLowerHexLen(s string, wantLen int) bool {
+	if len(s) != wantLen {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlnumLen(s string, wantLen int) bool {
+	if len(s) != wantLen {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+	}
+	return true
 }

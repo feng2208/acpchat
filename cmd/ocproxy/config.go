@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
@@ -14,10 +15,13 @@ import (
 )
 
 const (
-	defaultListen         = "127.0.0.1:8088"
-	defaultUserAgent      = "opencode/latest/2.6.6/acp"
-	defaultAcceptEncoding = "gzip, deflate, br, zstd"
-	defaultOpencodeClient = "acp"
+	defaultListen               = "127.0.0.1:8088"
+	defaultUserAgent            = "opencode/latest/2.6.6/acp"
+	defaultAcceptEncoding       = "gzip, deflate, br, zstd"
+	defaultOpencodeClient       = "acp"
+	opencodeProjectBytes        = 20 // 40 lowercase hex characters
+	opencodeSessionRandomLength = 26 // "ses_" + 26 alphanumeric characters (30 total)
+	base62Alphabet              = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 )
 
 // Config holds runtime settings for ocproxy.
@@ -288,7 +292,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 
 	c.OpencodeProject = strings.TrimSpace(c.OpencodeProject)
 	if c.OpencodeProject == "" {
-		id, err := randomHex(8)
+		id, err := randomHex(opencodeProjectBytes)
 		if err != nil {
 			return fmt.Errorf("generate opencode_project: %w", err)
 		}
@@ -296,7 +300,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 	}
 	c.OpencodeSession = strings.TrimSpace(c.OpencodeSession)
 	if c.OpencodeSession == "" {
-		id, err := randomHex(8)
+		id, err := randomBase62(opencodeSessionRandomLength)
 		if err != nil {
 			return fmt.Errorf("generate opencode_session: %w", err)
 		}
@@ -311,4 +315,17 @@ func randomHex(numBytes int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+func randomBase62(length int) (string, error) {
+	limit := big.NewInt(int64(len(base62Alphabet)))
+	out := make([]byte, length)
+	for i := range out {
+		n, err := rand.Int(rand.Reader, limit)
+		if err != nil {
+			return "", err
+		}
+		out[i] = base62Alphabet[n.Int64()]
+	}
+	return string(out), nil
 }
