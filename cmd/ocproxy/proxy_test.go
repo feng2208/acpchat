@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadConfigDefaultsAndValidation(t *testing.T) {
@@ -85,8 +86,9 @@ upstream_address: "1.2.3.4:99999"`,
 			if !isLowerHexLen(cfg.OpencodeProject, 40) {
 				t.Fatalf("unexpected generated opencode_project: %q (want 40 lowercase hex chars)", cfg.OpencodeProject)
 			}
-			if !strings.HasPrefix(cfg.OpencodeSession, "ses_") || !isAlnumLen(strings.TrimPrefix(cfg.OpencodeSession, "ses_"), 26) {
-				t.Fatalf("unexpected generated opencode_session: %q (want ses_ + 26 alphanumeric chars)", cfg.OpencodeSession)
+			body := strings.TrimPrefix(cfg.OpencodeSession, "ses_")
+			if !strings.HasPrefix(cfg.OpencodeSession, "ses_") || len(body) != 26 || !isLowerHexLen(body[:12], 12) || !strings.HasSuffix(body[:12], "ffe") || !isAlnumLen(body[12:], 14) {
+				t.Fatalf("unexpected generated opencode_session: %q (want ses_ + 12 descending hex ending in ffe + 14 base62)", cfg.OpencodeSession)
 			}
 		})
 	}
@@ -329,4 +331,62 @@ func isAlnumLen(s string, wantLen int) bool {
 		}
 	}
 	return true
+}
+
+func TestGenerateOpencodeSessionID(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		ts      string
+		counter uint64
+		wantHex string
+	}{
+		{
+			name:    "matches captured session 1",
+			ts:      "2026-12-23T01:45:54.947Z",
+			counter: 1,
+			wantHex: "d5f6c6ffcffe",
+		},
+		{
+			name:    "matches captured session 2",
+			ts:      "2026-12-24T01:29:54.358Z",
+			counter: 1,
+			wantHex: "d5a54bc49ffe",
+		},
+		{
+			name:    "matches captured session 3",
+			ts:      "2026-12-24T01:34:17.178Z",
+			counter: 1,
+			wantHex: "d5a50b9a5ffe",
+		},
+		{
+			name:    "higher counter",
+			ts:      "2026-12-24T01:34:17.178Z",
+			counter: 2,
+			wantHex: "d5a50b9a5ffd",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			now, err := time.Parse(time.RFC3339Nano, tc.ts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := generateOpencodeSessionID(now, tc.counter)
+			if err != nil {
+				t.Fatalf("generateOpencodeSessionID failed: %v", err)
+			}
+			if len(got) != 30 || !strings.HasPrefix(got, "ses_") {
+				t.Fatalf("unexpected format: %q", got)
+			}
+			if gotHex := got[4:16]; gotHex != tc.wantHex {
+				t.Fatalf("hex prefix = %q, want %q", gotHex, tc.wantHex)
+			}
+			if !isAlnumLen(got[16:], 14) {
+				t.Fatalf("random suffix = %q, want 14 base62 chars", got[16:])
+			}
+		})
+	}
 }

@@ -18,7 +18,7 @@ user_agent: "opencode/latest/2.6.6/acp"
 accept_encoding: "gzip, deflate, br, zstd"
 opencode_client: "acp"
 
-# Optional fixed 40-hex project id and ses_<26-alnum> session id (auto-generated at startup when empty)
+# Optional fixed 40-hex project id and ses_<12-hex><14-base62> session id (auto-generated at startup when empty)
 opencode_project: "93b33832757..." # openssl rand -hex 20
 opencode_session: "ses_d5f8..."
 

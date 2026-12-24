@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -20,7 +21,9 @@ const (
 	defaultAcceptEncoding       = "gzip, deflate, br, zstd"
 	defaultOpencodeClient       = "acp"
 	opencodeProjectBytes        = 20 // 40 lowercase hex characters
-	opencodeSessionRandomLength = 26 // "ses_" + 26 alphanumeric characters (30 total)
+	opencodeSessionHexMask      = 0xffffffffffff
+	opencodeSessionCounter      = 1  // inverted low 12 bits => "ffe"
+	opencodeSessionRandomLength = 14 // "ses_" + 12 descending-hex + 14 base62 (30 total)
 	base62Alphabet              = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 )
 
@@ -300,11 +303,11 @@ func (c *Config) applyDefaultsAndValidate() error {
 	}
 	c.OpencodeSession = strings.TrimSpace(c.OpencodeSession)
 	if c.OpencodeSession == "" {
-		id, err := randomBase62(opencodeSessionRandomLength)
+		id, err := generateOpencodeSessionID(time.Now(), opencodeSessionCounter)
 		if err != nil {
 			return fmt.Errorf("generate opencode_session: %w", err)
 		}
-		c.OpencodeSession = "ses_" + id
+		c.OpencodeSession = id
 	}
 	return nil
 }
@@ -328,4 +331,14 @@ func randomBase62(length int) (string, error) {
 		out[i] = base62Alphabet[n.Int64()]
 	}
 	return string(out), nil
+}
+
+func generateOpencodeSessionID(now time.Time, counter uint64) (string, error) {
+	ts := uint64(now.UnixMilli())
+	val := (^((ts << 12) | (counter & 0xfff))) & opencodeSessionHexMask
+	suffix, err := randomBase62(opencodeSessionRandomLength)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("ses_%012x%s", val, suffix), nil
 }
