@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -36,6 +37,9 @@ type ProxyServer struct {
 	debug       bool
 	debugMu     sync.Mutex
 	debugOut    io.Writer
+	modelsURL   string
+	models      atomic.Pointer[modelsSnapshot]
+	wg          sync.WaitGroup
 }
 
 // NewProxyServer builds a ProxyServer configured to mimic opencode 2.6.6 over HTTP/1.1 with uTLS.
@@ -65,6 +69,7 @@ func NewProxyServer(cfg *Config, debug bool) (*ProxyServer, error) {
 		transport:   transport,
 		debug:       debug,
 		debugOut:    os.Stdout,
+		modelsURL:   defaultModelsURL,
 	}
 	transport.DialContext = ps.dialContext
 	transport.DialTLSContext = ps.dialTLSWithFingerprint
@@ -76,12 +81,13 @@ func (ps *ProxyServer) Close() {
 	ps.transport.CloseIdleConnections()
 }
 
-// Handler returns the HTTP handler serving /healthz and /v1/chat/completions.
+// Handler returns the HTTP handler serving /healthz, /v1/models, and /v1/chat/completions.
 func (ps *ProxyServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	mux.HandleFunc("/v1/models", ps.withAuth(ps.handleModels))
 	mux.HandleFunc("/v1/chat/completions", ps.withAuth(ps.handleChatCompletions))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

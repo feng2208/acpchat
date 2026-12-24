@@ -35,7 +35,10 @@ func main() {
 	}
 
 	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer ps.Wait()
 	defer stop()
+
+	ps.StartModelsFetch(rootCtx)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -59,6 +62,8 @@ func main() {
 	case err := <-errCh:
 		if err != nil {
 			log.Printf("http server error: %v", err)
+			stop()
+			ps.Wait()
 			ps.Close()
 			os.Exit(1)
 		}
