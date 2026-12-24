@@ -1,11 +1,11 @@
-# Standalone OpenCode TLS-fingerprint proxy configuration
+# Standalone OpenCode TLS-fingerprint /v1/chat/completions proxy configuration
 listen: "0.0.0.0:8088"
 
 # Target OpenAI-compatible upstream endpoint (full URL)
 upstream_url: "https://opencode.ai/inference/openai/v1/chat/completions"
 
 # Optional target upstream endpoint for /v1/responses (returns 404 when empty)
-# upstream_url_responses: "https://opencode.ai/inference/openai/v1/responses"
+upstream_url_responses: "https://opencode.ai/inference/openai/v1/responses"
 
 # Optional direct TCP address (<ip>:<port>) for connecting upstream while keeping upstream_url Host/SNI
 upstream_address: ""
@@ -14,7 +14,7 @@ upstream_address: ""
 upstream_api_key: "public"
 
 # Optional local API keys required from clients calling ocproxy (empty disables local auth)
-api_keys: []
+api_keys: [""]
 
 # Request headers matching captured opencode 2.6.6 traffic
 user_agent: "opencode/latest/2.6.6/acp"
@@ -30,8 +30,9 @@ opencode_headers:
   - "X-Opencode-Client"
   - "X-Opencode-Session"
 
+
 chat_completions:
-  system_msg: "Here is some useful information about the environment you are running in:\n\u003cenv\u003e\n  Working directory: \n Is directory a git repo: \n Platform: \n\u003c/env\u003e"
+  system_msg: "Here is some useful information about the environment you are running in:\n<env>\n Working directory: \n Workspace root folder: \n Is directory a git repo: \n Platform: \n</env>"
   req_body:
     tools:
       - type: function
@@ -42,18 +43,30 @@ chat_completions:
       - stream: true
       - stream_options:
           include_usage: true
-  #   - temperature: "" # null or "" deletes the field; 0 and false are preserved
-  req_headers: []
+      #- reasoning_effort: max
+      #- temperature: "" # null or "" deletes the field; 0 and false are preserved
+
+  #req_headers:
   # - "Connection": ["keep-alive"]
   # - "X-Custom-Header": "" # null, "", or [] deletes the header
 
 responses:
-  system_msg: ""
+  system_msg: "Here is some useful information about the environment you are running in:\n<env>\n Working directory: \n Workspace root folder: \n Is directory a git repo: \n Platform: \n</env>"
   prompt_cache_key: "" # defaults to opencode_session when empty; always overrides request body for non-opencode clients
   req_body:
-    tools: []
-    # - type: function
-    #   name: read
-    config: []
-    # - store: false
-  req_headers: []
+    tools:
+      - type: function
+        name: read
+        parameters: {}
+    config:
+      - stream: true
+      - store: false
+      #- max_output_tokens: 256000,
+      #- include:
+      #  - reasoning.encrypted_content
+      #- temperature: "" # null or "" deletes the field; 0 and false are preserved
+
+  #req_headers:
+  # - "Connection": ["keep-alive"]
+  # - "X-Custom-Header": "" # null, "", or [] deletes the header
+
