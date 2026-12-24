@@ -29,20 +29,21 @@ const (
 
 // Config holds runtime settings for ocproxy.
 type Config struct {
-	Listen          string            `yaml:"listen"`
-	UpstreamURL     string            `yaml:"upstream_url"`
-	UpstreamAddress string            `yaml:"upstream_address"`
-	UpstreamAPIKey  string            `yaml:"upstream_api_key"`
-	APIKeys         []string          `yaml:"api_keys"`
-	UserAgent       string            `yaml:"user_agent"`
-	AcceptEncoding  string            `yaml:"accept_encoding"`
-	OpencodeClient  string            `yaml:"opencode_client"`
-	OpencodeProject string            `yaml:"opencode_project"`
-	OpencodeSession string            `yaml:"opencode_session"`
-	OpencodeHeaders []string          `yaml:"opencode_headers"`
-	SystemMsg       string            `yaml:"system_msg"`
-	ReqBody         ReqBodyRewrite    `yaml:"req_body"`
-	ReqHeaders      HeaderRewriteList `yaml:"req_headers"`
+	Listen               string            `yaml:"listen"`
+	UpstreamURL          string            `yaml:"upstream_url"`
+	UpstreamURLResponses string            `yaml:"upstream_url_responses"`
+	UpstreamAddress      string            `yaml:"upstream_address"`
+	UpstreamAPIKey       string            `yaml:"upstream_api_key"`
+	APIKeys              []string          `yaml:"api_keys"`
+	UserAgent            string            `yaml:"user_agent"`
+	AcceptEncoding       string            `yaml:"accept_encoding"`
+	OpencodeClient       string            `yaml:"opencode_client"`
+	OpencodeProject      string            `yaml:"opencode_project"`
+	OpencodeSession      string            `yaml:"opencode_session"`
+	OpencodeHeaders      []string          `yaml:"opencode_headers"`
+	SystemMsg            string            `yaml:"system_msg"`
+	ReqBody              ReqBodyRewrite    `yaml:"req_body"`
+	ReqHeaders           HeaderRewriteList `yaml:"req_headers"`
 }
 
 // ReqBodyRewrite configures JSON body mutations applied to non-opencode client requests.
@@ -237,9 +238,14 @@ func (c *Config) applyDefaultsAndValidate() error {
 	if c.UpstreamURL == "" {
 		return fmt.Errorf("upstream_url is required")
 	}
-	parsed, err := url.Parse(c.UpstreamURL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return fmt.Errorf("invalid upstream_url %q (expected http:// or https:// URL)", c.UpstreamURL)
+	if err := validateHTTPURL("upstream_url", c.UpstreamURL); err != nil {
+		return err
+	}
+	c.UpstreamURLResponses = strings.TrimSpace(c.UpstreamURLResponses)
+	if c.UpstreamURLResponses != "" {
+		if err := validateHTTPURL("upstream_url_responses", c.UpstreamURLResponses); err != nil {
+			return err
+		}
 	}
 
 	c.UpstreamAddress = strings.TrimSpace(c.UpstreamAddress)
@@ -341,4 +347,12 @@ func generateOpencodeSessionID(now time.Time, counter uint64) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("ses_%012x%s", val, suffix), nil
+}
+
+func validateHTTPURL(field, raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return fmt.Errorf("invalid %s %q (expected http:// or https:// URL)", field, raw)
+	}
+	return nil
 }

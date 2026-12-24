@@ -30,16 +30,17 @@ const maxRequestBodyBytes = 64 << 20 // 64 MiB
 
 // ProxyServer forwards /v1/chat/completions to the configured upstream using opencode's TLS fingerprint and headers.
 type ProxyServer struct {
-	cfg         *Config
-	upstreamURL *url.URL
-	dialer      *net.Dialer
-	transport   *http.Transport
-	debug       bool
-	debugMu     sync.Mutex
-	debugOut    io.Writer
-	modelsURL   string
-	models      atomic.Pointer[modelsSnapshot]
-	wg          sync.WaitGroup
+	cfg          *Config
+	upstreamURL  *url.URL
+	responsesURL *url.URL
+	dialer       *net.Dialer
+	transport    *http.Transport
+	debug        bool
+	debugMu      sync.Mutex
+	debugOut     io.Writer
+	modelsURL    string
+	models       atomic.Pointer[modelsSnapshot]
+	wg           sync.WaitGroup
 }
 
 // NewProxyServer builds a ProxyServer configured to mimic opencode 2.6.6 over HTTP/1.1 with uTLS.
@@ -47,6 +48,13 @@ func NewProxyServer(cfg *Config, debug bool) (*ProxyServer, error) {
 	parsed, err := url.Parse(cfg.UpstreamURL)
 	if err != nil || parsed.Host == "" {
 		return nil, fmt.Errorf("invalid upstream_url %q", cfg.UpstreamURL)
+	}
+	var parsedResponses *url.URL
+	if strings.TrimSpace(cfg.UpstreamURLResponses) != "" {
+		parsedResponses, err = url.Parse(strings.TrimSpace(cfg.UpstreamURLResponses))
+		if err != nil || parsedResponses.Host == "" {
+			return nil, fmt.Errorf("invalid upstream_url_responses %q", cfg.UpstreamURLResponses)
+		}
 	}
 	dialer := &net.Dialer{
 		Timeout:   30 * time.Second,
@@ -63,13 +71,14 @@ func NewProxyServer(cfg *Config, debug bool) (*ProxyServer, error) {
 		ExpectContinueTimeout: time.Second,
 	}
 	ps := &ProxyServer{
-		cfg:         cfg,
-		upstreamURL: parsed,
-		dialer:      dialer,
-		transport:   transport,
-		debug:       debug,
-		debugOut:    os.Stdout,
-		modelsURL:   defaultModelsURL,
+		cfg:          cfg,
+		upstreamURL:  parsed,
+		responsesURL: parsedResponses,
+		dialer:       dialer,
+		transport:    transport,
+		debug:        debug,
+		debugOut:     os.Stdout,
+		modelsURL:    defaultModelsURL,
 	}
 	transport.DialContext = ps.dialContext
 	transport.DialTLSContext = ps.dialTLSWithFingerprint
@@ -81,7 +90,7 @@ func (ps *ProxyServer) Close() {
 	ps.transport.CloseIdleConnections()
 }
 
-// Handler returns the HTTP handler serving /healthz, /v1/models, and /v1/chat/completions.
+// Handler returns the HTTP handler serving /healthz, /v1/models, /v1/chat/completions, and /v1/responses.
 func (ps *ProxyServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -89,6 +98,7 @@ func (ps *ProxyServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/models", ps.withAuth(ps.handleModels))
 	mux.HandleFunc("/v1/chat/completions", ps.withAuth(ps.handleChatCompletions))
+	mux.HandleFunc("/v1/responses", ps.withAuth(ps.handleResponses))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -180,14 +190,8 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	start := time.Now()
-
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "failed to read request body", "invalid_request_error", "invalid_body")
-		return
-	}
-	if len(rawBody) > maxRequestBodyBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "request body too large", "invalid_request_error", "body_too_large")
+	rawBody, ok := readClientRequestBody(w, r)
+	if !ok {
 		return
 	}
 
@@ -206,6 +210,79 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
+	contentType := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if contentType == "" {
+		contentType = "application/json"
+	}
+
+	ps.forwardUpstream(w, r, upstreamForwardParams{
+		start:              start,
+		targetURL:          ps.upstreamURL,
+		rawBody:            rawBody,
+		sendBody:           sendBody,
+		bodyIsGzip:         bodyIsGzip,
+		contentType:        contentType,
+		rewritten:          rewritten,
+		allowHeaderRewrite: shouldRewrite && len(ps.cfg.ReqHeaders) > 0,
+	})
+}
+
+func (ps *ProxyServer) handleResponses(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	if ps.responsesURL == nil {
+		writeError(w, http.StatusNotFound, "upstream_url_responses is not configured", "invalid_request_error", "not_found")
+		return
+	}
+	start := time.Now()
+	rawBody, ok := readClientRequestBody(w, r)
+	if !ok {
+		return
+	}
+
+	ps.forwardUpstream(w, r, upstreamForwardParams{
+		start:        start,
+		targetURL:    ps.responsesURL,
+		rawBody:      rawBody,
+		sendBody:     rawBody,
+		bodyIsGzip:   hasGzipMagic(rawBody),
+		contentType:  "application/json",
+		setKeepAlive: true,
+	})
+}
+
+type upstreamForwardParams struct {
+	start              time.Time
+	targetURL          *url.URL
+	rawBody            []byte
+	sendBody           []byte
+	bodyIsGzip         bool
+	contentType        string
+	rewritten          bool
+	setKeepAlive       bool
+	allowHeaderRewrite bool
+}
+
+func readClientRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read request body", "invalid_request_error", "invalid_body")
+		return nil, false
+	}
+	if len(rawBody) > maxRequestBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large", "invalid_request_error", "body_too_large")
+		return nil, false
+	}
+	return rawBody, true
+}
+
+func hasGzipMagic(data []byte) bool {
+	return len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b
+}
+
+func (ps *ProxyServer) forwardUpstream(w http.ResponseWriter, r *http.Request, p upstreamForwardParams) {
 	traceID, err := randomHex(16)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to generate trace id", "server_error", "rand_error")
@@ -216,24 +293,21 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "failed to generate span id", "server_error", "rand_error")
 		return
 	}
-
 	sessionID := ps.cfg.OpencodeSession
-	contentType := strings.TrimSpace(r.Header.Get("Content-Type"))
-	if contentType == "" {
-		contentType = "application/json"
-	}
 
-	outReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, ps.upstreamURL.String(), nil)
+	outReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, p.targetURL.String(), nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to build upstream request", "server_error", "request_build_error")
 		return
 	}
-	outReq.Host = ps.upstreamURL.Host
-
+	outReq.Host = p.targetURL.Host
 	outReq.Header.Set("Accept", "*/*")
 	outReq.Header.Set("Accept-Encoding", ps.cfg.AcceptEncoding)
-	outReq.Header.Set("Content-Type", contentType)
+	outReq.Header.Set("Content-Type", p.contentType)
 	outReq.Header.Set("Content-Encoding", "gzip")
+	if p.setKeepAlive {
+		outReq.Header.Set("Connection", "keep-alive")
+	}
 	outReq.Header.Set("User-Agent", ps.cfg.UserAgent)
 	outReq.Header.Set("X-Opencode-Client", ps.cfg.OpencodeClient)
 	outReq.Header.Set("X-Opencode-Project", ps.cfg.OpencodeProject)
@@ -246,14 +320,14 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 
 	if ps.cfg.UpstreamAPIKey != "" {
 		outReq.Header.Set("Authorization", "Bearer "+ps.cfg.UpstreamAPIKey)
-	} else if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
-		outReq.Header.Set("Authorization", auth)
 	}
 
-	if shouldRewrite && len(ps.cfg.ReqHeaders) > 0 {
+	if p.allowHeaderRewrite {
 		applyHeaderRewrites(outReq.Header, ps.cfg.ReqHeaders)
 	}
 
+	sendBody := p.sendBody
+	bodyIsGzip := p.bodyIsGzip
 	wantGzip := isSingleGzipEncoding(outReq.Header.Get("Content-Encoding"))
 	if wantGzip && !bodyIsGzip {
 		compressed, gzErr := compressGzip(sendBody)
@@ -286,25 +360,25 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 	}
 	resp, err := ps.transport.RoundTrip(outReq)
 	if err != nil {
-		dur := time.Since(start).Round(time.Millisecond)
+		dur := time.Since(p.start).Round(time.Millisecond)
 		if ps.debug {
 			ps.emitDebugTrace(debugTrace{
-				Timestamp:       start,
+				Timestamp:       p.start,
 				Duration:        dur,
-				Rewritten:       rewritten,
+				Rewritten:       p.rewritten,
 				Err:             fmt.Sprintf("upstream roundtrip: %v", err),
 				ClientMethod:    r.Method,
 				ClientURI:       r.URL.RequestURI(),
 				ClientHeaders:   r.Header,
-				ClientBody:      rawBody,
+				ClientBody:      p.rawBody,
 				UpstreamMethod:  outReq.Method,
-				UpstreamURL:     ps.upstreamURL.String(),
+				UpstreamURL:     p.targetURL.String(),
 				UpstreamHeaders: outReq.Header,
 				UpstreamBody:    sendBody,
 			})
 		} else {
 			log.Printf("[ocproxy] %s %s %s model=%q status=502 rewritten=%v req=%dB dur=%s err=%v",
-				r.RemoteAddr, r.Method, r.URL.RequestURI(), model, rewritten, len(rawBody), dur, err)
+				r.RemoteAddr, r.Method, r.URL.RequestURI(), model, p.rewritten, len(p.rawBody), dur, err)
 		}
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("upstream roundtrip: %v", err), "server_error", "upstream_error")
 		return
@@ -349,19 +423,19 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	dur := time.Since(start).Round(time.Millisecond)
+	dur := time.Since(p.start).Round(time.Millisecond)
 	if ps.debug {
 		ps.emitDebugTrace(debugTrace{
-			Timestamp:         start,
+			Timestamp:         p.start,
 			Duration:          dur,
-			Rewritten:         rewritten,
+			Rewritten:         p.rewritten,
 			Err:               traceErr,
 			ClientMethod:      r.Method,
 			ClientURI:         r.URL.RequestURI(),
 			ClientHeaders:     r.Header,
-			ClientBody:        rawBody,
+			ClientBody:        p.rawBody,
 			UpstreamMethod:    outReq.Method,
-			UpstreamURL:       ps.upstreamURL.String(),
+			UpstreamURL:       p.targetURL.String(),
 			UpstreamHeaders:   outReq.Header,
 			UpstreamBody:      sendBody,
 			RespStatus:        resp.Status,
@@ -372,7 +446,7 @@ func (ps *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 		})
 	} else {
 		log.Printf("[ocproxy] %s %s %s model=%q status=%d rewritten=%v req=%dB resp=%dB dur=%s",
-			r.RemoteAddr, r.Method, r.URL.RequestURI(), model, resp.StatusCode, rewritten, len(rawBody), respBytes, dur)
+			r.RemoteAddr, r.Method, r.URL.RequestURI(), model, resp.StatusCode, p.rewritten, len(p.rawBody), respBytes, dur)
 	}
 }
 

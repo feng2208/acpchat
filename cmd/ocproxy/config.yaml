@@ -4,10 +4,13 @@ listen: "0.0.0.0:8088"
 # Target OpenAI-compatible upstream endpoint (full URL)
 upstream_url: "https://opencode.ai/inference/openai/v1/chat/completions"
 
+# Optional target upstream endpoint for /v1/responses (returns 404 when empty)
+# upstream_url_responses: "https://opencode.ai/inference/openai/v1/responses"
+
 # Optional direct TCP address (<ip>:<port>) for connecting upstream while keeping upstream_url Host/SNI
 upstream_address: ""
 
-# Upstream Bearer token sent in Authorization header (leave empty to forward client's Authorization header)
+# Upstream Bearer token sent in Authorization header (leave empty to omit Authorization upstream)
 upstream_api_key: "public"
 
 # Optional local API keys required from clients calling ocproxy (empty disables local auth)

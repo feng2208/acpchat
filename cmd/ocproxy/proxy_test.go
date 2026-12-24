@@ -60,6 +60,17 @@ upstream_address: "1.2.3.4"`,
 upstream_address: "1.2.3.4:99999"`,
 			wantErr: true,
 		},
+		{
+			name: "valid upstream_url_responses",
+			yaml: `upstream_url: "https://opencode.ai/zen/v1/chat/completions"
+upstream_url_responses: "https://opencode.ai/inference/openai/v1/responses"`,
+		},
+		{
+			name: "invalid upstream_url_responses scheme",
+			yaml: `upstream_url: "https://opencode.ai/zen/v1/chat/completions"
+upstream_url_responses: "ftp://opencode.ai/inference/openai/v1/responses"`,
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {
