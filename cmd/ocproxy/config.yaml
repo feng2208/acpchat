@@ -19,8 +19,8 @@ accept_encoding: "gzip, deflate, br, zstd"
 opencode_client: "acp"
 
 # Optional fixed 40-hex project id and ses_<12-hex><14-base62> session id (auto-generated at startup when empty)
-opencode_project: "93b33832757..." # openssl rand -hex 20
-opencode_session: "ses_d5f8..."
+#opencode_project: "" # openssl rand -hex 20
+#opencode_session: ""
 
 # Rewrite rules below are ONLY applied when ALL headers listed in opencode_headers are absent from the client request.
 opencode_headers:
