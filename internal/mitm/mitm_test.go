@@ -1056,3 +1056,65 @@ func TestRedactHeadersKeepAuth(t *testing.T) {
 	assertHeaderVal(t, got, "Cookie", "[REDACTED]")
 	assertHeaderVal(t, got, "X-Api-Key", "[REDACTED]")
 }
+
+func TestProxyTracesResponsesWithoutHijackOrBlock(t *testing.T) {
+	t.Parallel()
+	const wantReq = `{"model":"gpt-5","input":"hello"}`
+	const wantResp = `{"id":"resp_1","output":"world"}`
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path != "/v1/responses" || string(body) != wantReq {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, wantResp)
+	}))
+	defer upstream.Close()
+
+	traceCh := make(chan Trace, 4)
+	proxy, err := New(func(tr Trace) {
+		traceCh <- tr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	proxy.SetBlockUnhijacked(true)
+
+	client := newTestProxyClient(t, proxy, upstream)
+	req, err := http.NewRequest(http.MethodPost, upstream.URL+"/v1/responses?stream=false", strings.NewReader(wantReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("responses request failed: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%q)", resp.StatusCode, string(respBody))
+	}
+	if string(respBody) != wantResp {
+		t.Fatalf("response body = %q, want %q", string(respBody), wantResp)
+	}
+
+	select {
+	case tr := <-traceCh:
+		if !strings.Contains(tr.URL, "/v1/responses") {
+			t.Fatalf("unexpected trace URL: %q", tr.URL)
+		}
+		if tr.RequestBody != wantReq {
+			t.Fatalf("trace RequestBody = %q, want %q", tr.RequestBody, wantReq)
+		}
+		if tr.ResponseBody != wantResp {
+			t.Fatalf("trace ResponseBody = %q, want %q", tr.ResponseBody, wantResp)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for /v1/responses trace")
+	}
+}

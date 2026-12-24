@@ -22,6 +22,7 @@ const (
 	defaultMaxCaptureBytes = 4 << 20 // 4 MiB per request/response body log
 	tlsHandshakeTimeout    = 10 * time.Second
 	traceURLSubstring      = "/chat/completions"
+	responsesURLSubstring  = "/v1/responses"
 )
 
 type targetHostKey struct{}
@@ -387,7 +388,7 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 	}
 
 	fullURL := outURL.String()
-	isChatURL := shouldTraceURL(fullURL)
+	isChatURL := isChatCompletionsURL(fullURL)
 	if isChatURL && r.Method == http.MethodPost {
 		pt := p.getPassthrough()
 		block := p.blockUnhijacked.Load()
@@ -406,7 +407,7 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request, scheme, host
 			r.ContentLength = int64(len(origReqBody))
 		}
 	}
-	shouldTrace := isChatURL && p.onTrace != nil
+	shouldTrace := shouldTraceURL(fullURL) && p.onTrace != nil
 
 	var trace Trace
 	if shouldTrace {
@@ -779,8 +780,12 @@ func copyResponseHeaders(dst, src http.Header) {
 	}
 }
 
-func shouldTraceURL(rawURL string) bool {
+func isChatCompletionsURL(rawURL string) bool {
 	return strings.Contains(rawURL, traceURLSubstring)
+}
+
+func shouldTraceURL(rawURL string) bool {
+	return isChatCompletionsURL(rawURL) || strings.Contains(rawURL, responsesURLSubstring)
 }
 
 func parseContentEncodings(contentEncoding string) []string {
